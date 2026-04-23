@@ -43,9 +43,12 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 /* Plugin configuration */
 static uint64_t fim_init_addr = 0;          /* Address of fim_init function */
+static uint64_t fim_exit_addr = 0;          /* Address of fim_exit function */
 static char output_file[256] = {0};         /* Output file path (COUNT mode) */
 static bool fim_init_seen = false;          /* Whether fim_init was executed */
+static bool fim_exit_seen = false;          /* Whether fim_exit was executed */
 static uint64_t fim_init_icount = 0;        /* Instruction count when fim_init executed */
+static uint64_t fim_exit_icount = 0;        /* Instruction count when fim_exit executed */
 
 /* Trigger mode configuration */
 static uint64_t target_icount = 0;          /* Target instruction count (0 = disabled) */
@@ -76,6 +79,20 @@ static void on_fim_init_exec(unsigned int vcpu_index, void *userdata)
         fim_init_icount = get_total_insn_count();
         g_autofree gchar *out = g_strdup_printf(
             "[icount] fim_init at instruction %" PRIu64 "\n", fim_init_icount);
+        qemu_plugin_outs(out);
+    }
+}
+
+/* Callback when fim_exit address is executed */
+static void on_fim_exit_exec(unsigned int vcpu_index, void *userdata)
+{
+    (void)vcpu_index;
+    (void)userdata;
+    if (!fim_exit_seen) {
+        fim_exit_seen = true;
+        fim_exit_icount = get_total_insn_count();
+        g_autofree gchar *out = g_strdup_printf(
+            "[icount] fim_exit at instruction %" PRIu64 "\n", fim_exit_icount);
         qemu_plugin_outs(out);
     }
 }
@@ -154,6 +171,15 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
             }
         }
 
+        /* Detect fim_exit execution */
+        if (fim_exit_addr != 0 && !fim_exit_seen) {
+            uint64_t insn_addr = qemu_plugin_insn_vaddr(insn);
+            if (insn_addr == fim_exit_addr) {
+                qemu_plugin_register_vcpu_insn_exec_cb(
+                    insn, on_fim_exit_exec, QEMU_PLUGIN_CB_NO_REGS, NULL);
+            }
+        }
+
         /* Register target check callback (trigger mode) */
         if (target_icount > 0 && !triggered) {
             qemu_plugin_register_vcpu_insn_exec_cb(
@@ -172,7 +198,12 @@ static void plugin_exit(qemu_plugin_id_t id, void *p)
         return;
     }
 
-    uint64_t total = get_total_insn_count();
+    uint64_t total_raw = get_total_insn_count();
+    /* Use fim_exit_icount as the effective total when available,
+     * because instructions after fim_exit (WFI loop during shutdown)
+     * are not part of the benchmark computation. */
+    uint64_t total = (fim_exit_seen && fim_exit_icount > 0)
+                     ? fim_exit_icount : total_raw;
 
     FILE *fp = fopen(output_file, "w");
     if (fp == NULL) {
@@ -183,14 +214,17 @@ static void plugin_exit(qemu_plugin_id_t id, void *p)
 
     fprintf(fp, "{\n");
     fprintf(fp, "  \"total_instructions\": %" PRIu64 ",\n", total);
-    fprintf(fp, "  \"fim_init_icount\": %" PRIu64 "\n", fim_init_icount);
+    fprintf(fp, "  \"fim_init_icount\": %" PRIu64 ",\n", fim_init_icount);
+    fprintf(fp, "  \"fim_exit_icount\": %" PRIu64 ",\n", fim_exit_icount);
+    fprintf(fp, "  \"total_instructions_raw\": %" PRIu64 "\n", total_raw);
     fprintf(fp, "}\n");
 
     fclose(fp);
 
     g_autofree gchar *summary = g_strdup_printf(
-        "[icount] Total: %" PRIu64 ", fim_init: %" PRIu64 "\n",
-        total, fim_init_icount);
+        "[icount] Total: %" PRIu64 " (raw: %" PRIu64 "), fim_init: %" PRIu64
+        ", fim_exit: %" PRIu64 "\n",
+        total, total_raw, fim_init_icount, fim_exit_icount);
     qemu_plugin_outs(summary);
 }
 
@@ -207,6 +241,9 @@ static void parse_args(int argc, char **argv)
         } else if (g_str_has_prefix(arg, "fim_init_addr=")) {
             char *value = strchr(arg, '=') + 1;
             fim_init_addr = strtoull(value, NULL, 16);  /* Parse as hex */
+        } else if (g_str_has_prefix(arg, "fim_exit_addr=")) {
+            char *value = strchr(arg, '=') + 1;
+            fim_exit_addr = strtoull(value, NULL, 16);  /* Parse as hex */
         } else if (g_str_has_prefix(arg, "target_icount=")) {
             char *value = strchr(arg, '=') + 1;
             target_icount = strtoull(value, NULL, 10);  /* Parse as decimal */
