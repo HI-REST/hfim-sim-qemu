@@ -1,0 +1,265 @@
+/*
+ * QEMU Plugin: icount_breakpoint
+ *
+ * Provides deterministic instruction counting for QEMU fault injection campaigns.
+ * Mirrors the SOFIA framework's instruction counting approach.
+ *
+ * Two modes:
+ *
+ * COUNT mode (default): Counts all instructions, records instruction count when
+ * PC hits fim_init, writes JSON output {total_instructions, fim_init_icount}
+ * on exit. Used during golden runs.
+ *
+ * TRIGGER mode: When target_icount is set, creates a trigger file when the
+ * instruction count reaches the target. The campaign code polls for this file
+ * and interrupts the CPU via GDB. Used during fault injection campaigns.
+ *
+ * Usage:
+ *   Golden run:
+ *     -plugin icount_breakpoint.so,output=/tmp/icount.json,fim_init_addr=0x80000608
+ *
+ *   Campaign injection:
+ *     -plugin icount_breakpoint.so,target_icount=2500000,trigger=/tmp/fim_trigger
+ *
+ * Build:
+ *   make -C fim/plugins/
+ *
+ * Author: FIM Framework
+ * License: MIT
+ */
+
+#include <assert.h>
+#include <fcntl.h>
+#include <glib.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <qemu-plugin.h>
+
+QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
+
+/* Plugin configuration */
+static uint64_t fim_init_addr = 0;          /* Address of fim_init function */
+static char output_file[256] = {0};         /* Output file path (COUNT mode) */
+static bool fim_init_seen = false;          /* Whether fim_init was executed */
+static uint64_t fim_init_icount = 0;        /* Instruction count when fim_init executed */
+
+/* Trigger mode configuration */
+static uint64_t target_icount = 0;          /* Target instruction count (0 = disabled) */
+static char trigger_file[256] = {0};        /* Trigger file path */
+static bool triggered = false;              /* Whether trigger has fired */
+
+/* Per-vCPU instruction counter (using scoreboard for performance) */
+static struct qemu_plugin_scoreboard *scoreboard;
+static qemu_plugin_u64 insn_count;
+
+/* Get total instruction count across all vCPUs */
+static uint64_t get_total_insn_count(void)
+{
+    uint64_t total = 0;
+    for (unsigned int i = 0; i < qemu_plugin_num_vcpus(); i++) {
+        total += qemu_plugin_u64_get(insn_count, i);
+    }
+    return total;
+}
+
+/* Callback when fim_init address is executed */
+static void on_fim_init_exec(unsigned int vcpu_index, void *userdata)
+{
+    (void)vcpu_index;
+    (void)userdata;
+    if (!fim_init_seen) {
+        fim_init_seen = true;
+        fim_init_icount = get_total_insn_count();
+        g_autofree gchar *out = g_strdup_printf(
+            "[icount] fim_init at instruction %" PRIu64 "\n", fim_init_icount);
+        qemu_plugin_outs(out);
+    }
+}
+
+/* Callback to check if target instruction count is reached */
+static void on_target_check(unsigned int vcpu_index, void *userdata)
+{
+    (void)userdata;
+    if (triggered) {
+        return;
+    }
+
+    uint64_t count = qemu_plugin_u64_get(insn_count, vcpu_index);
+    if (count >= target_icount) {
+        triggered = true;
+
+        /* Create trigger file to signal the campaign code */
+        int fd = open(trigger_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            /* Write the actual instruction count for debugging */
+            char buf[64];
+            int len = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", count);
+            if (len > 0) {
+                ssize_t w = write(fd, buf, len);
+                (void)w;
+            }
+            close(fd);
+        }
+
+        /*
+         * Block the vCPU thread to prevent further instruction execution.
+         * The campaign code will detect the trigger file and pause the VM
+         * via QMP 'stop'. Without this sleep, the benchmark completes all
+         * remaining instructions before Python can react (~1ms latency).
+         * The sleep is interrupted when QEMU processes the QMP stop command,
+         * or times out after 5 seconds as a safety net.
+         */
+        g_autofree gchar *msg = g_strdup_printf(
+            "[icount] TRIGGER at instruction %" PRIu64 ", blocking vCPU\n",
+            count);
+        qemu_plugin_outs(msg);
+
+        /*
+         * Wait for Python to acknowledge by removing the trigger file,
+         * or time out after 2 seconds. Python needs ~5ms to detect the
+         * file and send QMP stop, so this loop typically exits quickly.
+         */
+        for (int i = 0; i < 2000; i++) {
+            if (access(trigger_file, F_OK) != 0) {
+                break;  /* Trigger file removed = Python acknowledged */
+            }
+            usleep(1000);  /* 1ms */
+        }
+    }
+}
+
+/* Translation callback: instrument each instruction in the TB */
+static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
+{
+    (void)id;
+    size_t n_insns = qemu_plugin_tb_n_insns(tb);
+
+    for (size_t i = 0; i < n_insns; i++) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+
+        /* Fast inline counter increment using scoreboard */
+        qemu_plugin_register_vcpu_insn_exec_inline_per_vcpu(
+            insn, QEMU_PLUGIN_INLINE_ADD_U64, insn_count, 1);
+
+        /* Detect fim_init execution */
+        if (fim_init_addr != 0 && !fim_init_seen) {
+            uint64_t insn_addr = qemu_plugin_insn_vaddr(insn);
+            if (insn_addr == fim_init_addr) {
+                qemu_plugin_register_vcpu_insn_exec_cb(
+                    insn, on_fim_init_exec, QEMU_PLUGIN_CB_NO_REGS, NULL);
+            }
+        }
+
+        /* Register target check callback (trigger mode) */
+        if (target_icount > 0 && !triggered) {
+            qemu_plugin_register_vcpu_insn_exec_cb(
+                insn, on_target_check, QEMU_PLUGIN_CB_NO_REGS, NULL);
+        }
+    }
+}
+
+/* Write results to JSON file on exit */
+static void plugin_exit(qemu_plugin_id_t id, void *p)
+{
+    (void)id;
+    (void)p;
+
+    if (output_file[0] == '\0') {
+        return;
+    }
+
+    uint64_t total = get_total_insn_count();
+
+    FILE *fp = fopen(output_file, "w");
+    if (fp == NULL) {
+        fprintf(stderr, "[icount] ERROR: Failed to open output file: %s\n",
+                output_file);
+        return;
+    }
+
+    fprintf(fp, "{\n");
+    fprintf(fp, "  \"total_instructions\": %" PRIu64 ",\n", total);
+    fprintf(fp, "  \"fim_init_icount\": %" PRIu64 "\n", fim_init_icount);
+    fprintf(fp, "}\n");
+
+    fclose(fp);
+
+    g_autofree gchar *summary = g_strdup_printf(
+        "[icount] Total: %" PRIu64 ", fim_init: %" PRIu64 "\n",
+        total, fim_init_icount);
+    qemu_plugin_outs(summary);
+}
+
+/* Parse plugin arguments */
+static void parse_args(int argc, char **argv)
+{
+    for (int i = 0; i < argc; i++) {
+        char *arg = argv[i];
+
+        if (g_str_has_prefix(arg, "output=")) {
+            char *value = strchr(arg, '=') + 1;
+            strncpy(output_file, value, sizeof(output_file) - 1);
+            output_file[sizeof(output_file) - 1] = '\0';
+        } else if (g_str_has_prefix(arg, "fim_init_addr=")) {
+            char *value = strchr(arg, '=') + 1;
+            fim_init_addr = strtoull(value, NULL, 16);  /* Parse as hex */
+        } else if (g_str_has_prefix(arg, "target_icount=")) {
+            char *value = strchr(arg, '=') + 1;
+            target_icount = strtoull(value, NULL, 10);  /* Parse as decimal */
+        } else if (g_str_has_prefix(arg, "trigger=")) {
+            char *value = strchr(arg, '=') + 1;
+            strncpy(trigger_file, value, sizeof(trigger_file) - 1);
+            trigger_file[sizeof(trigger_file) - 1] = '\0';
+        } else if (g_str_has_prefix(arg, "mode=") || g_str_has_prefix(arg, "target=")) {
+            /* Legacy arguments - ignored */
+        }
+    }
+}
+
+/* Plugin entry point */
+QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
+                                           const qemu_info_t *info,
+                                           int argc, char **argv)
+{
+    (void)info;
+
+    /* Parse command-line arguments */
+    parse_args(argc, argv);
+
+    if (target_icount > 0) {
+        g_autofree gchar *msg = g_strdup_printf(
+            "[icount] Mode: TRIGGER (target=%" PRIu64 ", trigger=%s)\n",
+            target_icount, trigger_file);
+        qemu_plugin_outs(msg);
+    } else {
+        qemu_plugin_outs("[icount] Mode: COUNT\n");
+    }
+
+    if (output_file[0] != '\0') {
+        qemu_plugin_outs("[icount] Output: ");
+        qemu_plugin_outs(output_file);
+        qemu_plugin_outs("\n");
+    }
+
+    if (fim_init_addr != 0) {
+        g_autofree gchar *msg = g_strdup_printf(
+            "[icount] fim_init: 0x%" PRIx64 "\n", fim_init_addr);
+        qemu_plugin_outs(msg);
+    }
+
+    /* Create scoreboard for per-vCPU instruction counting */
+    scoreboard = qemu_plugin_scoreboard_new(sizeof(uint64_t));
+    insn_count = qemu_plugin_scoreboard_u64(scoreboard);
+
+    /* Register translation callback */
+    qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans);
+
+    /* Register exit callback */
+    qemu_plugin_register_atexit_cb(id, plugin_exit, NULL);
+
+    return 0;
+}
