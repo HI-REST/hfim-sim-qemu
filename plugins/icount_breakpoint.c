@@ -55,6 +55,18 @@ static uint64_t target_icount = 0;          /* Target instruction count (0 = dis
 static char trigger_file[256] = {0};        /* Trigger file path */
 static bool triggered = false;              /* Whether trigger has fired */
 
+/* Hang-cutoff configuration (phase-S6, SOFIA-Hang parity).
+ * A SECOND icount target, relative to the same checkpoint as target_icount.
+ * When the post-injection run reaches hang_icount it means the benchmark ran
+ * past factor x golden_icount without finishing -- the icount-deterministic
+ * equivalent of SOFIA's Hang (FIM_HANG_THRESHOLD=0.5 -> 1.5x golden_icount).
+ * The plugin only signals (writes hang_trigger_file and exits the process);
+ * the campaign classifies the run as a hang/icount-timeout. 0 = disabled, so
+ * a run without this arg is bounded only by wall-clock as before. */
+static uint64_t hang_icount = 0;            /* Hang cutoff instr count (0 = disabled) */
+static char hang_trigger_file[256] = {0};   /* Hang trigger file path */
+static bool hang_fired = false;             /* Whether hang cutoff has fired */
+
 /* Per-vCPU instruction counter (using scoreboard for performance) */
 static struct qemu_plugin_scoreboard *scoreboard;
 static qemu_plugin_u64 insn_count;
@@ -149,6 +161,48 @@ static void on_target_check(unsigned int vcpu_index, void *userdata)
     }
 }
 
+/* Callback to check the hang cutoff (phase-S6).
+ *
+ * Fires once when the per-vCPU instruction count reaches hang_icount. Writes
+ * the hang_trigger file (so the campaign can distinguish an icount-hang from a
+ * wall-clock timeout) and terminates the process. Termination is deliberate
+ * and terminal: a run that reaches factor x golden_icount post-injection has,
+ * by definition, failed to finish, so there is nothing left to observe. Using
+ * _exit() (not exit()) skips atexit handlers -- in particular plugin_exit's
+ * COUNT-mode JSON write, which must never run on a hang (it would clobber the
+ * golden icount file with a partial count). */
+static void on_hang_check(unsigned int vcpu_index, void *userdata)
+{
+    (void)userdata;
+    if (hang_fired) {
+        return;
+    }
+
+    uint64_t count = qemu_plugin_u64_get(insn_count, vcpu_index);
+    if (count >= hang_icount) {
+        hang_fired = true;
+
+        int fd = open(hang_trigger_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            char buf[64];
+            int len = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", count);
+            if (len > 0) {
+                ssize_t w = write(fd, buf, len);
+                (void)w;
+            }
+            close(fd);
+        }
+
+        g_autofree gchar *msg = g_strdup_printf(
+            "[icount] HANG cutoff at instruction %" PRIu64
+            " (limit %" PRIu64 "), terminating\n",
+            count, hang_icount);
+        qemu_plugin_outs(msg);
+
+        _exit(0);
+    }
+}
+
 /* Translation callback: instrument each instruction in the TB */
 static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
 {
@@ -184,6 +238,12 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         if (target_icount > 0 && !triggered) {
             qemu_plugin_register_vcpu_insn_exec_cb(
                 insn, on_target_check, QEMU_PLUGIN_CB_NO_REGS, NULL);
+        }
+
+        /* Register hang-cutoff callback (phase-S6) */
+        if (hang_icount > 0 && !hang_fired) {
+            qemu_plugin_register_vcpu_insn_exec_cb(
+                insn, on_hang_check, QEMU_PLUGIN_CB_NO_REGS, NULL);
         }
     }
 }
@@ -251,6 +311,13 @@ static void parse_args(int argc, char **argv)
             char *value = strchr(arg, '=') + 1;
             strncpy(trigger_file, value, sizeof(trigger_file) - 1);
             trigger_file[sizeof(trigger_file) - 1] = '\0';
+        } else if (g_str_has_prefix(arg, "hang_icount=")) {
+            char *value = strchr(arg, '=') + 1;
+            hang_icount = strtoull(value, NULL, 10);  /* Parse as decimal */
+        } else if (g_str_has_prefix(arg, "hang_trigger=")) {
+            char *value = strchr(arg, '=') + 1;
+            strncpy(hang_trigger_file, value, sizeof(hang_trigger_file) - 1);
+            hang_trigger_file[sizeof(hang_trigger_file) - 1] = '\0';
         } else if (g_str_has_prefix(arg, "mode=") || g_str_has_prefix(arg, "target=")) {
             /* Legacy arguments - ignored */
         }
@@ -274,6 +341,13 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         qemu_plugin_outs(msg);
     } else {
         qemu_plugin_outs("[icount] Mode: COUNT\n");
+    }
+
+    if (hang_icount > 0) {
+        g_autofree gchar *msg = g_strdup_printf(
+            "[icount] Hang cutoff: %" PRIu64 " (hang_trigger=%s)\n",
+            hang_icount, hang_trigger_file);
+        qemu_plugin_outs(msg);
     }
 
     if (output_file[0] != '\0') {
