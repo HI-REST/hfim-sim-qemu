@@ -50,6 +50,20 @@ static bool fim_exit_seen = false;          /* Whether fim_exit was executed */
 static uint64_t fim_init_icount = 0;        /* Instruction count when fim_init executed */
 static uint64_t fim_exit_icount = 0;        /* Instruction count when fim_exit executed */
 
+/* Per-PC hit histogram for the [fim_init, fim_exit) window (W4).
+ *
+ * The injection window can contain loops, so a single global "window hit
+ * count" over-counts outer-loop PCs and under-counts inner-loop PCs. To draw a
+ * loop-iteration hit-instance K uniformly over a SPECIFIC PC's executions, the
+ * campaign needs the per-PC trip count. We accumulate one counter per distinct
+ * PC that executes while the window is active (between fim_init and fim_exit),
+ * keyed by virtual address. window_active is set in on_fim_init_exec and
+ * cleared in on_fim_exit_exec; window_hist is only touched while it is true.
+ * Disabled (window_hist == NULL) unless both fim_init_addr and fim_exit_addr
+ * are supplied, so non-window runs pay nothing. */
+static bool window_active = false;          /* True between fim_init and fim_exit */
+static GHashTable *window_hist = NULL;      /* uint64_t pc -> uint64_t hit count */
+
 /* Trigger mode configuration */
 static uint64_t target_icount = 0;          /* Target instruction count (0 = disabled) */
 static char trigger_file[256] = {0};        /* Trigger file path */
@@ -89,6 +103,9 @@ static void on_fim_init_exec(unsigned int vcpu_index, void *userdata)
     if (!fim_init_seen) {
         fim_init_seen = true;
         fim_init_icount = get_total_insn_count();
+        if (window_hist != NULL) {
+            window_active = true;
+        }
         g_autofree gchar *out = g_strdup_printf(
             "[icount] fim_init at instruction %" PRIu64 "\n", fim_init_icount);
         qemu_plugin_outs(out);
@@ -103,10 +120,27 @@ static void on_fim_exit_exec(unsigned int vcpu_index, void *userdata)
     if (!fim_exit_seen) {
         fim_exit_seen = true;
         fim_exit_icount = get_total_insn_count();
+        window_active = false;
         g_autofree gchar *out = g_strdup_printf(
             "[icount] fim_exit at instruction %" PRIu64 "\n", fim_exit_icount);
         qemu_plugin_outs(out);
     }
+}
+
+/* Callback to record a per-PC hit while the injection window is active (W4).
+ * userdata carries the instruction's virtual address (boxed as a pointer-sized
+ * integer at translation time). Only counts when window_active is true, so
+ * instructions before fim_init / after fim_exit are excluded. */
+static void on_window_pc_exec(unsigned int vcpu_index, void *userdata)
+{
+    (void)vcpu_index;
+    if (!window_active || window_hist == NULL) {
+        return;
+    }
+    uint64_t pc = (uint64_t)(uintptr_t)userdata;
+    gpointer key = GUINT_TO_POINTER(pc);
+    uint64_t prev = (uint64_t)(uintptr_t)g_hash_table_lookup(window_hist, key);
+    g_hash_table_insert(window_hist, key, (gpointer)(uintptr_t)(prev + 1));
 }
 
 /* Callback to check if target instruction count is reached */
@@ -234,6 +268,17 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
             }
         }
 
+        /* Register per-PC window hit counter (W4). Gated at runtime by
+         * window_active, so a callback fires on every instruction but only
+         * tallies between fim_init and fim_exit. The PC is boxed into userdata
+         * at translation time. */
+        if (window_hist != NULL) {
+            uint64_t insn_addr = qemu_plugin_insn_vaddr(insn);
+            qemu_plugin_register_vcpu_insn_exec_cb(
+                insn, on_window_pc_exec, QEMU_PLUGIN_CB_NO_REGS,
+                (void *)(uintptr_t)insn_addr);
+        }
+
         /* Register target check callback (trigger mode) */
         if (target_icount > 0 && !triggered) {
             qemu_plugin_register_vcpu_insn_exec_cb(
@@ -276,7 +321,29 @@ static void plugin_exit(qemu_plugin_id_t id, void *p)
     fprintf(fp, "  \"total_instructions\": %" PRIu64 ",\n", total);
     fprintf(fp, "  \"fim_init_icount\": %" PRIu64 ",\n", fim_init_icount);
     fprintf(fp, "  \"fim_exit_icount\": %" PRIu64 ",\n", fim_exit_icount);
-    fprintf(fp, "  \"total_instructions_raw\": %" PRIu64 "\n", total_raw);
+    fprintf(fp, "  \"total_instructions_raw\": %" PRIu64 ",\n", total_raw);
+
+    /* Per-PC window histogram (W4): {"0x80000034": 4096, ...}. Empty object
+     * when window counting was disabled or the window never executed -- the
+     * campaign degrades K to 0 (first-hit) in that case. */
+    fprintf(fp, "  \"window_hits\": {");
+    if (window_hist != NULL) {
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, window_hist);
+        bool first = true;
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            uint64_t pc = (uint64_t)(uintptr_t)key;
+            uint64_t hits = (uint64_t)(uintptr_t)value;
+            fprintf(fp, "%s\n    \"0x%" PRIx64 "\": %" PRIu64,
+                    first ? "" : ",", pc, hits);
+            first = false;
+        }
+        if (!first) {
+            fprintf(fp, "\n  ");
+        }
+    }
+    fprintf(fp, "}\n");
     fprintf(fp, "}\n");
 
     fclose(fp);
@@ -360,6 +427,14 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         g_autofree gchar *msg = g_strdup_printf(
             "[icount] fim_init: 0x%" PRIx64 "\n", fim_init_addr);
         qemu_plugin_outs(msg);
+    }
+
+    /* Enable per-PC window histogram (W4) only when both window bounds are
+     * known. Without fim_exit_addr the window never closes, so a histogram
+     * would be meaningless; without fim_init_addr it never opens. */
+    if (fim_init_addr != 0 && fim_exit_addr != 0) {
+        window_hist = g_hash_table_new(g_direct_hash, g_direct_equal);
+        qemu_plugin_outs("[icount] Window PC histogram: enabled\n");
     }
 
     /* Create scoreboard for per-vCPU instruction counting */
