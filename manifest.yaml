@@ -1,0 +1,39 @@
+# hfim-sim-qemu manifest. Read by hfim-core at campaign setup.
+name: hfim-sim-qemu
+version: 9.2.2             # QEMU version; patch bumps for plugin-only changes,
+                           # major when the plugin protocol changes
+core: ">=1.1,<2"
+backends: [qemu]
+sdk:
+  build_target: qemu-bare  # bare-metal ELF on the virt machine
+  toolchains:
+    riscv64: riscv64-unknown-elf-gcc
+    aarch64: aarch64-linux-gnu-gcc
+boards: []                 # the virt machine per arch; platform packages add boards
+archs:
+  riscv64: {machine: virt, cpu: rv64}
+  aarch64: {machine: virt, cpu: cortex-a57}
+  arm:     {machine: virt, cpu: cortex-a15}
+runtime:
+  docker:
+    image: hfim-sim-qemu:9.2.2
+    binary:
+      riscv64: /opt/qemu/bin/qemu-system-riscv64
+      aarch64: /opt/qemu/bin/qemu-system-aarch64
+      arm: /opt/qemu/bin/qemu-system-arm
+    gdb: /usr/bin/gdb-multiarch
+    plugins:
+      icount_breakpoint: /opt/qemu/lib/libicount_breakpoint.so
+    root: /opt/qemu
+  native:
+    install: install.sh
+    binary:
+      riscv64: ${HFIM_SIM_QEMU}/bin/qemu-system-riscv64
+      aarch64: ${HFIM_SIM_QEMU}/bin/qemu-system-aarch64
+      arm: ${HFIM_SIM_QEMU}/bin/qemu-system-arm
+    gdb: gdb-multiarch
+    plugins:
+      icount_breakpoint: ${HFIM_SIM_QEMU}/lib/libicount_breakpoint.so
+    root: ${HFIM_SIM_QEMU}
+env: {}
+firmware: []
