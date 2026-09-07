@@ -24,6 +24,8 @@ runtime:
     gdb: /usr/bin/gdb-multiarch
     plugins:
       icount_breakpoint: /opt/qemu/lib/libicount_breakpoint.so
+    tools:                 # binutils the campaign layer shells out to
+      objdump: /usr/bin/riscv64-unknown-elf-objdump
     root: /opt/qemu
   native:
     install: install.sh
@@ -34,6 +36,8 @@ runtime:
     gdb: gdb-multiarch
     plugins:
       icount_breakpoint: ${HFIM_SIM_QEMU}/lib/libicount_breakpoint.so
+    tools:
+      objdump: riscv64-unknown-elf-objdump   # from PATH in a native install
     root: ${HFIM_SIM_QEMU}
 env: {}
 firmware: []
