@@ -21,4 +21,10 @@ ninja -C build -j"$(nproc)" && ninja -C build install
 make -C "$ROOT/plugins" QEMU_BUILD_DIR="$PREFIX" QEMU_CFLAGS="-I$PREFIX/include" CC=gcc
 mkdir -p "$PREFIX/lib" && cp "$ROOT/plugins/libicount_breakpoint.so" "$PREFIX/lib/"
 cp "$ROOT/manifest.yaml" "$PREFIX/manifest.yaml"
+
+REGISTRY="${HFIM_HOME:-$HOME/.hfim}/simulators/hfim-sim-qemu/$VERSION"
+mkdir -p "$REGISTRY"
+cp "$ROOT/manifest.yaml" "$REGISTRY/manifest.yaml"
+
 echo "hfim-sim-qemu $VERSION installed under $PREFIX; export HFIM_SIM_QEMU=$PREFIX"
+echo "registered at $REGISTRY"
