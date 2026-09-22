@@ -81,6 +81,22 @@ static uint64_t hang_icount = 0;            /* Hang cutoff instr count (0 = disa
 static char hang_trigger_file[256] = {0};   /* Hang trigger file path */
 static bool hang_fired = false;             /* Whether hang cutoff has fired */
 
+/* Pre-arm configuration.
+ * one-insn-per-tb makes a stop land on the instruction that was asked for
+ * rather than at the end of its translation block, but it costs roughly a
+ * quarter of the run time because nothing gets grouped. The mode can be
+ * turned on partway through a run (the counter here is per instruction, so
+ * regrouping blocks does not move it), which means a campaign only has to
+ * pay for it near the target instead of from the start.
+ *
+ * This is the earlier count that says "the target is close now". Unlike the
+ * hang cutoff it does not end the process: it writes its file and execution
+ * carries on, leaving the campaign to switch the mode and continue.
+ * 0 = disabled, and then nothing here costs anything. */
+static uint64_t prearm_icount = 0;          /* Pre-arm instr count (0 = disabled) */
+static char prearm_file[256] = {0};         /* Pre-arm signal file path */
+static bool prearm_fired = false;           /* Whether pre-arm has fired */
+
 /* Per-vCPU instruction counter (using scoreboard for performance) */
 static struct qemu_plugin_scoreboard *scoreboard;
 static qemu_plugin_u64 insn_count;
@@ -141,6 +157,33 @@ static void on_window_pc_exec(unsigned int vcpu_index, void *userdata)
     gpointer key = GUINT_TO_POINTER(pc);
     uint64_t prev = (uint64_t)(uintptr_t)g_hash_table_lookup(window_hist, key);
     g_hash_table_insert(window_hist, key, (gpointer)(uintptr_t)(prev + 1));
+}
+
+/* Fires once when the count reaches prearm_icount, ahead of target_icount.
+ * Only signals: the run continues, and the campaign switches QEMU into
+ * one-insn-per-tb before the target arrives. */
+static void on_prearm_check(unsigned int vcpu_index, void *userdata)
+{
+    (void)userdata;
+    if (prearm_fired) {
+        return;
+    }
+
+    uint64_t count = qemu_plugin_u64_get(insn_count, vcpu_index);
+    if (count >= prearm_icount) {
+        prearm_fired = true;
+
+        int fd = open(prearm_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            char buf[64];
+            int len = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", count);
+            if (len > 0) {
+                ssize_t w = write(fd, buf, len);
+                (void)w;
+            }
+            close(fd);
+        }
+    }
 }
 
 /* Callback to check if target instruction count is reached */
@@ -285,6 +328,12 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
                 insn, on_target_check, QEMU_PLUGIN_CB_NO_REGS, NULL);
         }
 
+        /* Register pre-arm callback */
+        if (prearm_icount > 0 && !prearm_fired) {
+            qemu_plugin_register_vcpu_insn_exec_cb(
+                insn, on_prearm_check, QEMU_PLUGIN_CB_NO_REGS, NULL);
+        }
+
         /* Register hang-cutoff callback (phase-S6) */
         if (hang_icount > 0 && !hang_fired) {
             qemu_plugin_register_vcpu_insn_exec_cb(
@@ -378,6 +427,13 @@ static void parse_args(int argc, char **argv)
             char *value = strchr(arg, '=') + 1;
             strncpy(trigger_file, value, sizeof(trigger_file) - 1);
             trigger_file[sizeof(trigger_file) - 1] = '\0';
+        } else if (g_str_has_prefix(arg, "prearm_icount=")) {
+            char *value = strchr(arg, '=') + 1;
+            prearm_icount = strtoull(value, NULL, 10);  /* Parse as decimal */
+        } else if (g_str_has_prefix(arg, "prearm_file=")) {
+            char *value = strchr(arg, '=') + 1;
+            strncpy(prearm_file, value, sizeof(prearm_file) - 1);
+            prearm_file[sizeof(prearm_file) - 1] = '\0';
         } else if (g_str_has_prefix(arg, "hang_icount=")) {
             char *value = strchr(arg, '=') + 1;
             hang_icount = strtoull(value, NULL, 10);  /* Parse as decimal */
