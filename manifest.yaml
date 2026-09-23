@@ -1,6 +1,6 @@
 # hfim-sim-qemu manifest. Read by hfim-core at campaign setup.
 name: hfim-sim-qemu
-version: 9.2.2             # QEMU version; patch bumps for plugin-only changes,
+version: 9.2.3             # QEMU version; patch bumps for plugin-only changes,
                            # major when the plugin protocol changes
 core: ">=1.1,<2"
 backends: [qemu]
@@ -16,7 +16,7 @@ archs:
   arm:     {machine: virt, cpu: cortex-a15}
 runtime:
   docker:
-    image: hfim-sim-qemu:9.2.2
+    image: hfim-sim-qemu:9.2.3
     binary:
       riscv64: /opt/qemu/bin/qemu-system-riscv64
       aarch64: /opt/qemu/bin/qemu-system-aarch64
@@ -39,5 +39,11 @@ runtime:
     tools:
       objdump: riscv64-unknown-elf-objdump   # from PATH in a native install
     root: ${HFIM_SIM_QEMU}
+# What the bundled icount plugin understands, so a campaign can tell
+# whether a feature is available instead of sending an argument an older
+# plugin would ignore without saying so.
+plugin_features:
+  - prearm_icount        # signals ahead of the target without ending the run
+
 env: {}
 firmware: []
