@@ -183,6 +183,27 @@ static void on_prearm_check(unsigned int vcpu_index, void *userdata)
             }
             close(fd);
         }
+
+        /*
+         * Hold the vCPU here, the same way the target trigger does, and for
+         * a reason specific to this signal: one-insn-per-tb governs how the
+         * next block is translated, not how the blocks already running are
+         * executed. A hot loop whose blocks are chained to each other never
+         * returns to the execution loop that would notice the new setting,
+         * so flipping it while that loop runs changes nothing.
+         *
+         * Blocking inside the callback stops the vCPU on this instruction,
+         * which breaks out of the chain. The campaign flips the flag while
+         * we are held here and removes the file; execution then resumes
+         * through the loop, reads the new setting, and translates what
+         * follows one instruction at a time.
+         */
+        for (int i = 0; i < 2000; i++) {
+            if (access(prearm_file, F_OK) != 0) {
+                break;  /* campaign acknowledged */
+            }
+            usleep(1000);  /* 1ms */
+        }
     }
 }
 
