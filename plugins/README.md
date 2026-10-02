@@ -1,183 +1,69 @@
-# QEMU icount_breakpoint Plugin
+# icount_breakpoint
 
-This QEMU TCG plugin provides deterministic instruction counting for fault injection campaigns. It mirrors the SOFIA framework's instruction counting approach.
+The QEMU TCG plugin hfim-core loads to measure a golden run and to stop
+an injection run at its point. hfim-core builds the argument string; this
+lists what each argument does.
 
-## Overview
+## What it does
 
-The plugin counts all executed instructions during benchmark execution, detects when the `fim_init` function is called (marking the start of application code), and writes the results to a JSON file on exit. This data is used by FIM campaigns to determine the injection window `[fim_init_icount, total_instructions]`, ensuring faults are injected during computation rather than initialization.
+**Count** (golden run). Counts executed instructions, notes the count at
+`fim_init` and `fim_exit`, and between the two keeps a per-PC histogram:
+how many times each instruction ran. On exit it writes JSON:
 
-**Note**: An earlier version included BREAKPOINT mode for pausing at specific instruction counts, but this was removed because QEMU plugins cannot reliably pause VM execution across all QEMU versions. FIM now uses GDB's `interrupt_execution()` with timer-based injection instead.
-
-## Building
-
-### Prerequisites
-
-- QEMU development headers (`qemu-plugin.h`)
-- GLib development headers
-- pkg-config
-- gcc
-
-On Debian/Ubuntu:
-```bash
-sudo apt-get install libglib2.0-dev pkg-config gcc
-```
-
-### Compile
-
-```bash
-make -C fim/plugins/
-```
-
-This produces `libicount_breakpoint.so` in the `fim/plugins/` directory.
-
-## Usage
-
-### COUNT Mode
-
-Use during golden runs to measure total instruction count and identify when application code begins (fim_init).
-
-```bash
-qemu-system-riscv64 \
-  -M virt -cpu c906fdv -m 256M -nographic \
-  -kernel build/quicksort_dmr/bin/quicksort_dmr.elf \
-  -plugin fim/plugins/libicount_breakpoint.so,output=/tmp/icount.json,fim_init_addr=0x80000608
-```
-
-**Arguments:**
-- `output=<filepath>` - Path for JSON output (required)
-- `fim_init_addr=<hex_address>` - Address of fim_init function (optional, hex format with 0x prefix)
-
-**Output format** (`icount.json`):
 ```json
 {
-  "total_instructions": 15234567,
-  "fim_init_icount": 123456
+  "total_instructions": 93755140,
+  "fim_init_icount": 9581676,
+  "fim_exit_icount": 93755100,
+  "total_instructions_raw": 93755140,
+  "window_hits": { "0x80000330": 409920, "...": 1 }
 }
 ```
 
-### Legacy BREAKPOINT Mode (Removed)
+`window_hits` is what a breakpoint-mode campaign draws its injection PC
+and hit instance K from. The histogram is shared by every vCPU and taken
+under a lock, since under MTTCG each vCPU is a host thread.
 
-Earlier versions supported BREAKPOINT mode to pause at specific instruction counts, but this was removed due to architectural limitations. QEMU plugins cannot reliably request VM stops across all QEMU versions. FIM campaigns now use:
+**Trigger** (injection run). When the armed condition is met the plugin
+writes the trigger file and holds that vCPU until the campaign removes
+the file, which it does once it has paused the VM over QMP. Conditions:
 
-1. **Timer-based injection**: `continue()` for calculated duration + `interrupt_execution()`
-2. **Breakpoint-based injection**: GDB breakpoints at random `.text` addresses
+- an instruction count (`target_icount`), for icount mode;
+- the K-th execution of one PC (`target_pc`, `target_pc_hits`), for a
+  large breakpoint-mode hit instance, which gdb would otherwise count with
+  one machine stop per hit. Only that instruction carries a callback.
 
-Both approaches provide the same deterministic, reproducible fault injection while avoiding plugin limitations.
+The file says what fired: `instruction <n>`, `pc_hit <n>`, or
+`fim_exit <n>` when the program reached `fim_exit` before an armed PC hit.
 
-## Integration with FIM Framework
+## Arguments
 
-### Golden Run (task-061)
+| Argument | Meaning |
+|---|---|
+| `output=<path>` | write the counts JSON there on exit |
+| `fim_init_addr=<hex>`, `fim_exit_addr=<hex>` | the window; with both, the per-PC histogram is on. With `target_pc`, hits count only after `fim_init` |
+| `instrument_lo=<hex>`, `instrument_hi=<hex>` | attach the per-PC callback only to `[lo, hi)`, the program's code. The histogram is the same (nothing else runs inside the window); firmware that runs before the program does not pay for it |
+| `target_icount=<n>`, `trigger=<path>` | fire on that instruction count |
+| `target_pc=<hex>`, `target_pc_hits=<n>`, `trigger=<path>` | fire on the n-th execution of that PC, counted over every vCPU |
+| `prearm_icount=<n>`, `prearm_file=<path>` | signal ahead of `target_icount` without stopping |
+| `hang_icount=<n>`, `hang_trigger=<path>` | past that count, write the file and end QEMU (hang cutoff) |
+| `mode=`, `target=` | old arguments, ignored |
 
-The golden run uses COUNT mode:
+A run that arms only `target_pc` skips the per-instruction counter, so it
+runs at full speed everywhere but that one PC. Unknown arguments are
+ignored, so a newer hfim-core talking to an older plugin degrades rather
+than fails.
 
-1. Resolve `fim_init` address from ELF symbol table
-2. Launch QEMU with COUNT mode plugin
-3. After benchmark completes, read `icount.json`
-4. Store `total_instructions` and `fim_init_icount` in `trace.json`
+## Build
 
-### Injection Campaign (task-062)
-
-Campaigns use BREAKPOINT mode:
-
-1. Load `fim_init_icount` and `total_instructions` from golden data
-2. PRNG selects random count in `[fim_init_icount, total_instructions]`
-3. Start QEMU with BREAKPOINT mode, target set to selected count
-4. Restore checkpoint, continue execution
-5. Plugin pauses CPU at target count
-6. GDB injects fault
-7. Continue execution to completion
-
-## Implementation Details
-
-### Performance
-
-The plugin uses QEMU's scoreboard API with inline counters (`QEMU_PLUGIN_INLINE_ADD_U64`) for minimal overhead. Instruction counting adds ~5-10% overhead compared to native QEMU execution.
-
-### Multi-vCPU Support
-
-The plugin tracks per-vCPU instruction counts and aggregates them for threshold checking. This ensures correct behavior with SMP targets.
-
-### Signal Handling
-
-In BREAKPOINT mode, the plugin raises `SIGTRAP` to notify the debugger. This is reliable across QEMU versions and architectures.
-
-### Precision
-
-Instruction counts are accurate to the TB (Translation Block) granularity. The plugin checks the threshold at each TB boundary, so the actual stop point may be a few instructions past the target (typically 1-10 instructions).
-
-## Troubleshooting
-
-### Plugin fails to load
-
-**Symptom**: `qemu-system-riscv64: -plugin: could not load plugin`
-
-**Solutions:**
-- Check that `libicount_breakpoint.so` exists in the specified path
-- Verify plugin was compiled for the correct architecture
-- Check QEMU version compatibility (requires QEMU 5.0+)
-
-### COUNT mode: no output file
-
-**Symptom**: `icount.json` not created after QEMU exits
-
-**Solutions:**
-- Verify `output=` path is writable
-- Check QEMU logs for plugin error messages
-- Ensure benchmark actually completes (doesn't hang)
-
-### BREAKPOINT mode: CPU doesn't stop
-
-**Symptom**: Execution completes without hitting breakpoint
-
-**Solutions:**
-- Check that `target` count is within `[fim_init_icount, total_instructions]` range
-- Verify GDB is connected and listening for signals
-- Check that QEMU was started with `-S -gdb tcp::PORT`
-
-### fim_init not detected
-
-**Symptom**: `fim_init_icount: 0` in output
-
-**Solutions:**
-- Verify `fim_init_addr` matches the actual function address in ELF
-- Check with: `objdump -t <elf> | grep fim_init`
-- Ensure fim_init is actually called during execution (not dead code)
-
-## Testing
-
-### Quick test: COUNT mode
+Against the QEMU it will be loaded into (the plugin API is versioned):
 
 ```bash
-# Build and run
-make -C fim/plugins/
-qemu-system-riscv64 -M virt -cpu c906fdv -m 256M -nographic \
-  -kernel build/quicksort_dmr/bin/quicksort_dmr.elf \
-  -plugin fim/plugins/libicount_breakpoint.so,mode=count,output=/tmp/test.json,fim_init_addr=0x80000608
-
-# Verify output
-cat /tmp/test.json
-# Should show: {"total_instructions": <large number>, "fim_init_icount": <smaller number>}
+make -C plugins QEMU_BUILD_DIR=/path/to/qemu/build
 ```
 
-### Quick test: BREAKPOINT mode
+`install.sh` and the `Dockerfile` do this for the packaged QEMU. hfim-core
+looks for the plugin in `<directory of qemu-system-*>/plugins/` first.
 
-```bash
-# Terminal 1: Start QEMU with plugin
-qemu-system-riscv64 -M virt -cpu c906fdv -m 256M -nographic \
-  -kernel build/quicksort_dmr/bin/quicksort_dmr.elf \
-  -S -gdb tcp::1234 \
-  -plugin fim/plugins/libicount_breakpoint.so,mode=breakpoint,target=100000
-
-# Terminal 2: Connect GDB
-riscv64-unknown-linux-gnu-gdb build/quicksort_dmr/bin/quicksort_dmr.elf
-(gdb) target remote :1234
-(gdb) continue
-# Should stop near instruction 100000
-(gdb) info registers pc
-```
-
-## References
-
-- QEMU Plugin API: https://qemu.readthedocs.io/en/latest/devel/tcg-plugins.html
-- SOFIA Framework: Papageorgiou et al., "SOFIA: An automated framework for soft error resilience"
-- FIM Implementation Plan: `FIM_PLAN.md`
+Replace a deployed `.so` by writing a new file and renaming it over the
+old one, not by copying onto it: a running QEMU has the old one mapped.
