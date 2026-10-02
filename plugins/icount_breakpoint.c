@@ -154,12 +154,20 @@ static void on_fim_init_exec(unsigned int vcpu_index, void *userdata)
     }
 }
 
+static void fire_trigger(const char *what, uint64_t count);
+
 /* Callback when fim_exit address is executed */
 static void on_fim_exit_exec(unsigned int vcpu_index, void *userdata)
 {
     (void)vcpu_index;
     (void)userdata;
     if (!fim_exit_seen) {
+        /* The program finished before the armed PC-hit came: say so through
+         * the trigger file, so the campaign draws another point instead of
+         * waiting out its timeout on a machine that never exits. */
+        if (target_pc != 0 && !triggered) {
+            fire_trigger("fim_exit", target_pc_count);
+        }
         fim_exit_seen = true;
         fim_exit_icount = get_total_insn_count();
         window_active = false;
@@ -245,9 +253,9 @@ static void fire_trigger(const char *what, uint64_t count)
     /* Create trigger file to signal the campaign code */
     int fd = open(trigger_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
-        /* Write the count for debugging */
-        char buf[64];
-        int len = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", count);
+        /* What fired, and the count: "pc_hit 3940", "fim_exit 218" */
+        char buf[96];
+        int len = snprintf(buf, sizeof(buf), "%s %" PRIu64 "\n", what, count);
         if (len > 0) {
             ssize_t w = write(fd, buf, len);
             (void)w;
@@ -262,7 +270,7 @@ static void fire_trigger(const char *what, uint64_t count)
      * remaining instructions before Python can react (~1ms latency).
      */
     g_autofree gchar *msg = g_strdup_printf(
-        "[icount] TRIGGER at %s %" PRIu64 ", blocking vCPU\n", what, count);
+        "[icount] TRIGGER %s %" PRIu64 ", blocking vCPU\n", what, count);
     qemu_plugin_outs(msg);
 
     /*
@@ -304,7 +312,7 @@ static void on_target_pc(unsigned int vcpu_index, void *userdata)
     }
     uint64_t n = __atomic_add_fetch(&target_pc_count, 1, __ATOMIC_RELAXED);
     if (n == target_pc_hits && !triggered) {
-        fire_trigger("pc hit", n);
+        fire_trigger("pc_hit", n);
     }
 }
 
@@ -600,8 +608,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
      * so skip the per-instruction counter and leave the run at full speed
      * everywhere but target_pc. */
     count_insns = !(target_pc != 0 && target_icount == 0 && hang_icount == 0
-                    && prearm_icount == 0 && fim_exit_addr == 0
-                    && output_file[0] == '\0');
+                    && prearm_icount == 0 && output_file[0] == '\0');
 
     /* Create scoreboard for per-vCPU instruction counting */
     scoreboard = qemu_plugin_scoreboard_new(sizeof(uint64_t));
