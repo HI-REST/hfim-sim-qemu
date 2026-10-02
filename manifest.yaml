@@ -44,6 +44,8 @@ runtime:
 # plugin would ignore without saying so.
 plugin_features:
   - prearm_icount        # signals ahead of the target without ending the run
+  - pc_hit_trigger       # target_pc/target_pc_hits: fire on the K-th execution of a PC
+  - instrument_range     # instrument_lo/instrument_hi: count only the program's code
 
 env: {}
 firmware: []
