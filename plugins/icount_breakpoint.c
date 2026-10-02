@@ -67,13 +67,15 @@ static GHashTable *window_hist = NULL;      /* uint64_t pc -> uint64_t hit count
  * several of them update window_hist at once. GHashTable is not
  * thread-safe; this lock serialises the updates. */
 static GMutex window_lock;
-/* Code range the histogram counts, [window_lo, window_hi). Only
- * instructions inside it get the per-PC callback. 0/0 = everything. A
- * firmware boot runs its own code (e.g. the PolarFire HSS) for seconds
- * before the benchmark; a callback on every one of those instructions
- * slowed that firmware enough to break its timed boot handshakes. */
-static uint64_t window_lo = 0;
-static uint64_t window_hi = 0;
+/* Code the per-PC callback is attached to, [instrument_lo, instrument_hi):
+ * the program's own executable code. It does not change what the
+ * histogram holds (code outside the program never runs inside the
+ * window), only what measuring costs: a firmware that runs before the
+ * program (e.g. the PolarFire HSS) would otherwise pay a callback on
+ * every instruction, which slowed it enough to break its timed boot.
+ * 0/0 = attach everywhere. */
+static uint64_t instrument_lo = 0;
+static uint64_t instrument_hi = 0;
 
 /* Trigger mode configuration */
 static uint64_t target_icount = 0;          /* Target instruction count (0 = disabled) */
@@ -351,8 +353,8 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
          * at translation time. */
         if (window_hist != NULL) {
             uint64_t insn_addr = qemu_plugin_insn_vaddr(insn);
-            bool in_range = window_hi == 0 ||
-                (insn_addr >= window_lo && insn_addr < window_hi);
+            bool in_range = instrument_hi == 0 ||
+                (insn_addr >= instrument_lo && insn_addr < instrument_hi);
             if (in_range) {
                 qemu_plugin_register_vcpu_insn_exec_cb(
                     insn, on_window_pc_exec, QEMU_PLUGIN_CB_NO_REGS,
@@ -458,12 +460,12 @@ static void parse_args(int argc, char **argv)
         } else if (g_str_has_prefix(arg, "fim_exit_addr=")) {
             char *value = strchr(arg, '=') + 1;
             fim_exit_addr = strtoull(value, NULL, 16);  /* Parse as hex */
-        } else if (g_str_has_prefix(arg, "window_lo=")) {
+        } else if (g_str_has_prefix(arg, "instrument_lo=")) {
             char *value = strchr(arg, '=') + 1;
-            window_lo = strtoull(value, NULL, 16);      /* Parse as hex */
-        } else if (g_str_has_prefix(arg, "window_hi=")) {
+            instrument_lo = strtoull(value, NULL, 16);  /* Parse as hex */
+        } else if (g_str_has_prefix(arg, "instrument_hi=")) {
             char *value = strchr(arg, '=') + 1;
-            window_hi = strtoull(value, NULL, 16);      /* Parse as hex */
+            instrument_hi = strtoull(value, NULL, 16);  /* Parse as hex */
         } else if (g_str_has_prefix(arg, "target_icount=")) {
             char *value = strchr(arg, '=') + 1;
             target_icount = strtoull(value, NULL, 10);  /* Parse as decimal */
