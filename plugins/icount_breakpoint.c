@@ -1,28 +1,23 @@
 /*
  * QEMU Plugin: icount_breakpoint
  *
- * Provides deterministic instruction counting for QEMU fault injection campaigns.
- * Mirrors the SOFIA framework's instruction counting approach.
- *
- * Two modes:
- *
- * COUNT mode (default): Counts all instructions, records instruction count when
- * PC hits fim_init, writes JSON output {total_instructions, fim_init_icount}
- * on exit. Used during golden runs.
- *
- * TRIGGER mode: When target_icount is set, creates a trigger file when the
- * instruction count reaches the target. The campaign code polls for this file
- * and interrupts the CPU via GDB. Used during fault injection campaigns.
+ * Counts instructions for a golden run (with a per-PC histogram over the
+ * fim_init..fim_exit window) and, in an injection run, fires a trigger on
+ * an instruction count or on the K-th execution of one PC. See README.md
+ * for every argument.
  *
  * Usage:
  *   Golden run:
- *     -plugin icount_breakpoint.so,output=/tmp/icount.json,fim_init_addr=0x80000608
+ *     -plugin icount_breakpoint.so,output=/tmp/icount.json,fim_init_addr=0x80000608,fim_exit_addr=0x80000700
  *
- *   Campaign injection:
+ *   Injection, icount mode:
  *     -plugin icount_breakpoint.so,target_icount=2500000,trigger=/tmp/fim_trigger
  *
+ *   Injection, breakpoint mode, large hit instance:
+ *     -plugin icount_breakpoint.so,target_pc=0x80000330,target_pc_hits=409919,trigger=/tmp/fim_trigger
+ *
  * Build:
- *   make -C fim/plugins/
+ *   make -C plugins QEMU_BUILD_DIR=/path/to/qemu/build
  *
  * Author: FIM Framework
  * License: MIT
