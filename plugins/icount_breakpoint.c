@@ -82,6 +82,16 @@ static uint64_t target_icount = 0;          /* Target instruction count (0 = dis
 static char trigger_file[256] = {0};        /* Trigger file path */
 static bool triggered = false;              /* Whether trigger has fired */
 
+/* PC-hit trigger: fire the same trigger (file + held vCPU) on the
+ * target_pc_hits-th execution of target_pc, counted over every vCPU. This
+ * is the breakpoint-mode hit instance K counted inside QEMU: a gdb ignore
+ * count stops the machine on every hit before the K-th, which for a hot
+ * loop PC (hundreds of thousands of hits) does not fit in any timeout.
+ * Only the instruction at target_pc carries a callback. */
+static uint64_t target_pc = 0;              /* PC to count (0 = disabled) */
+static uint64_t target_pc_hits = 0;         /* Fire on this execution (1-based) */
+static uint64_t target_pc_count = 0;        /* Executions so far, all vCPUs */
+
 /* Hang-cutoff configuration (phase-S6, SOFIA-Hang parity).
  * A SECOND icount target, relative to the same checkpoint as target_icount.
  * When the post-injection run reaches hang_icount it means the benchmark ran
@@ -112,6 +122,9 @@ static bool prearm_fired = false;           /* Whether pre-arm has fired */
 
 /* Per-vCPU instruction counter (using scoreboard for performance) */
 static struct qemu_plugin_scoreboard *scoreboard;
+/* False when nothing needs the instruction count (only the PC-hit trigger
+ * is armed): then no instruction carries the inline counter. */
+static bool count_insns = true;
 static qemu_plugin_u64 insn_count;
 
 /* Get total instruction count across all vCPUs */
@@ -223,6 +236,48 @@ static void on_prearm_check(unsigned int vcpu_index, void *userdata)
 }
 
 /* Callback to check if target instruction count is reached */
+/* Write the trigger file and hold this vCPU until the campaign removes it
+ * (or 2 s pass). Shared by the icount and the PC-hit trigger. */
+static void fire_trigger(const char *what, uint64_t count)
+{
+    triggered = true;
+
+    /* Create trigger file to signal the campaign code */
+    int fd = open(trigger_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        /* Write the count for debugging */
+        char buf[64];
+        int len = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", count);
+        if (len > 0) {
+            ssize_t w = write(fd, buf, len);
+            (void)w;
+        }
+        close(fd);
+    }
+
+    /*
+     * Block the vCPU thread to prevent further instruction execution.
+     * The campaign code will detect the trigger file and pause the VM
+     * via QMP 'stop'. Without this sleep, the benchmark completes all
+     * remaining instructions before Python can react (~1ms latency).
+     */
+    g_autofree gchar *msg = g_strdup_printf(
+        "[icount] TRIGGER at %s %" PRIu64 ", blocking vCPU\n", what, count);
+    qemu_plugin_outs(msg);
+
+    /*
+     * Wait for Python to acknowledge by removing the trigger file,
+     * or time out after 2 seconds. Python needs ~5ms to detect the
+     * file and send QMP stop, so this loop typically exits quickly.
+     */
+    for (int i = 0; i < 2000; i++) {
+        if (access(trigger_file, F_OK) != 0) {
+            break;  /* Trigger file removed = Python acknowledged */
+        }
+        usleep(1000);  /* 1ms */
+    }
+}
+
 static void on_target_check(unsigned int vcpu_index, void *userdata)
 {
     (void)userdata;
@@ -232,45 +287,24 @@ static void on_target_check(unsigned int vcpu_index, void *userdata)
 
     uint64_t count = qemu_plugin_u64_get(insn_count, vcpu_index);
     if (count >= target_icount) {
-        triggered = true;
+        fire_trigger("instruction", count);
+    }
+}
 
-        /* Create trigger file to signal the campaign code */
-        int fd = open(trigger_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
-            /* Write the actual instruction count for debugging */
-            char buf[64];
-            int len = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", count);
-            if (len > 0) {
-                ssize_t w = write(fd, buf, len);
-                (void)w;
-            }
-            close(fd);
-        }
-
-        /*
-         * Block the vCPU thread to prevent further instruction execution.
-         * The campaign code will detect the trigger file and pause the VM
-         * via QMP 'stop'. Without this sleep, the benchmark completes all
-         * remaining instructions before Python can react (~1ms latency).
-         * The sleep is interrupted when QEMU processes the QMP stop command,
-         * or times out after 5 seconds as a safety net.
-         */
-        g_autofree gchar *msg = g_strdup_printf(
-            "[icount] TRIGGER at instruction %" PRIu64 ", blocking vCPU\n",
-            count);
-        qemu_plugin_outs(msg);
-
-        /*
-         * Wait for Python to acknowledge by removing the trigger file,
-         * or time out after 2 seconds. Python needs ~5ms to detect the
-         * file and send QMP stop, so this loop typically exits quickly.
-         */
-        for (int i = 0; i < 2000; i++) {
-            if (access(trigger_file, F_OK) != 0) {
-                break;  /* Trigger file removed = Python acknowledged */
-            }
-            usleep(1000);  /* 1ms */
-        }
+/* Callback on target_pc only: count its executions across vCPUs and fire
+ * on the target_pc_hits-th. The add is atomic since vCPUs are threads.
+ * With fim_init_addr given, only executions after fim_init count, the same
+ * window the golden's histogram (where K is drawn from) counts over. */
+static void on_target_pc(unsigned int vcpu_index, void *userdata)
+{
+    (void)vcpu_index;
+    (void)userdata;
+    if (fim_init_addr != 0 && !fim_init_seen) {
+        return;
+    }
+    uint64_t n = __atomic_add_fetch(&target_pc_count, 1, __ATOMIC_RELAXED);
+    if (n == target_pc_hits && !triggered) {
+        fire_trigger("pc hit", n);
     }
 }
 
@@ -325,9 +359,19 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
     for (size_t i = 0; i < n_insns; i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
 
-        /* Fast inline counter increment using scoreboard */
-        qemu_plugin_register_vcpu_insn_exec_inline_per_vcpu(
-            insn, QEMU_PLUGIN_INLINE_ADD_U64, insn_count, 1);
+        /* Fast inline counter increment using scoreboard. A run that only
+         * arms the PC-hit trigger needs no instruction count at all. */
+        if (count_insns) {
+            qemu_plugin_register_vcpu_insn_exec_inline_per_vcpu(
+                insn, QEMU_PLUGIN_INLINE_ADD_U64, insn_count, 1);
+        }
+
+        /* PC-hit trigger: a callback on target_pc only */
+        if (target_pc != 0 && !triggered &&
+                qemu_plugin_insn_vaddr(insn) == target_pc) {
+            qemu_plugin_register_vcpu_insn_exec_cb(
+                insn, on_target_pc, QEMU_PLUGIN_CB_NO_REGS, NULL);
+        }
 
         /* Detect fim_init execution */
         if (fim_init_addr != 0 && !fim_init_seen) {
@@ -469,6 +513,12 @@ static void parse_args(int argc, char **argv)
         } else if (g_str_has_prefix(arg, "target_icount=")) {
             char *value = strchr(arg, '=') + 1;
             target_icount = strtoull(value, NULL, 10);  /* Parse as decimal */
+        } else if (g_str_has_prefix(arg, "target_pc=")) {
+            char *value = strchr(arg, '=') + 1;
+            target_pc = strtoull(value, NULL, 16);      /* Parse as hex */
+        } else if (g_str_has_prefix(arg, "target_pc_hits=")) {
+            char *value = strchr(arg, '=') + 1;
+            target_pc_hits = strtoull(value, NULL, 10); /* Parse as decimal */
         } else if (g_str_has_prefix(arg, "trigger=")) {
             char *value = strchr(arg, '=') + 1;
             strncpy(trigger_file, value, sizeof(trigger_file) - 1);
@@ -538,6 +588,20 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         window_hist = g_hash_table_new(g_direct_hash, g_direct_equal);
         qemu_plugin_outs("[icount] Window PC histogram: enabled\n");
     }
+
+    if (target_pc != 0) {
+        g_autofree gchar *msg = g_strdup_printf(
+            "[icount] PC-hit trigger: 0x%" PRIx64 " on hit %" PRIu64 " (trigger=%s)\n",
+            target_pc, target_pc_hits, trigger_file);
+        qemu_plugin_outs(msg);
+    }
+
+    /* Only the PC-hit trigger armed: nothing reads the instruction count,
+     * so skip the per-instruction counter and leave the run at full speed
+     * everywhere but target_pc. */
+    count_insns = !(target_pc != 0 && target_icount == 0 && hang_icount == 0
+                    && prearm_icount == 0 && fim_exit_addr == 0
+                    && output_file[0] == '\0');
 
     /* Create scoreboard for per-vCPU instruction counting */
     scoreboard = qemu_plugin_scoreboard_new(sizeof(uint64_t));
