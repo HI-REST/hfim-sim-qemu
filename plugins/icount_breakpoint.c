@@ -63,6 +63,17 @@ static uint64_t fim_exit_icount = 0;        /* Instruction count when fim_exit e
  * are supplied, so non-window runs pay nothing. */
 static bool window_active = false;          /* True between fim_init and fim_exit */
 static GHashTable *window_hist = NULL;      /* uint64_t pc -> uint64_t hit count */
+/* Under MTTCG every vCPU is its own host thread, so on an SMP guest
+ * several of them update window_hist at once. GHashTable is not
+ * thread-safe; this lock serialises the updates. */
+static GMutex window_lock;
+/* Code range the histogram counts, [window_lo, window_hi). Only
+ * instructions inside it get the per-PC callback. 0/0 = everything. A
+ * firmware boot runs its own code (e.g. the PolarFire HSS) for seconds
+ * before the benchmark; a callback on every one of those instructions
+ * slowed that firmware enough to break its timed boot handshakes. */
+static uint64_t window_lo = 0;
+static uint64_t window_hi = 0;
 
 /* Trigger mode configuration */
 static uint64_t target_icount = 0;          /* Target instruction count (0 = disabled) */
@@ -155,8 +166,10 @@ static void on_window_pc_exec(unsigned int vcpu_index, void *userdata)
     }
     uint64_t pc = (uint64_t)(uintptr_t)userdata;
     gpointer key = GUINT_TO_POINTER(pc);
+    g_mutex_lock(&window_lock);
     uint64_t prev = (uint64_t)(uintptr_t)g_hash_table_lookup(window_hist, key);
     g_hash_table_insert(window_hist, key, (gpointer)(uintptr_t)(prev + 1));
+    g_mutex_unlock(&window_lock);
 }
 
 /* Fires once when the count reaches prearm_icount, ahead of target_icount.
@@ -338,9 +351,13 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
          * at translation time. */
         if (window_hist != NULL) {
             uint64_t insn_addr = qemu_plugin_insn_vaddr(insn);
-            qemu_plugin_register_vcpu_insn_exec_cb(
-                insn, on_window_pc_exec, QEMU_PLUGIN_CB_NO_REGS,
-                (void *)(uintptr_t)insn_addr);
+            bool in_range = window_hi == 0 ||
+                (insn_addr >= window_lo && insn_addr < window_hi);
+            if (in_range) {
+                qemu_plugin_register_vcpu_insn_exec_cb(
+                    insn, on_window_pc_exec, QEMU_PLUGIN_CB_NO_REGS,
+                    (void *)(uintptr_t)insn_addr);
+            }
         }
 
         /* Register target check callback (trigger mode) */
@@ -441,6 +458,12 @@ static void parse_args(int argc, char **argv)
         } else if (g_str_has_prefix(arg, "fim_exit_addr=")) {
             char *value = strchr(arg, '=') + 1;
             fim_exit_addr = strtoull(value, NULL, 16);  /* Parse as hex */
+        } else if (g_str_has_prefix(arg, "window_lo=")) {
+            char *value = strchr(arg, '=') + 1;
+            window_lo = strtoull(value, NULL, 16);      /* Parse as hex */
+        } else if (g_str_has_prefix(arg, "window_hi=")) {
+            char *value = strchr(arg, '=') + 1;
+            window_hi = strtoull(value, NULL, 16);      /* Parse as hex */
         } else if (g_str_has_prefix(arg, "target_icount=")) {
             char *value = strchr(arg, '=') + 1;
             target_icount = strtoull(value, NULL, 10);  /* Parse as decimal */
