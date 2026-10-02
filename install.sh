@@ -13,6 +13,16 @@ if [ ! -d "$SRC" ]; then
     git clone --depth 1 --branch "v$VERSION" https://gitlab.com/qemu-project/qemu.git "$SRC"
 fi
 cd "$SRC"
+# Fixes this package carries on top of QEMU (see patches/README.md). A tree
+# that already has one (a re-run on the same QEMU_SRC) is left as it is.
+for p in "$ROOT"/patches/*.patch; do
+    if git apply --reverse --check "$p" 2>/dev/null; then
+        echo "already applied: $p"
+    else
+        git apply "$p"
+        echo "applied: $p"
+    fi
+done
 ./configure --target-list=riscv64-softmmu,aarch64-softmmu,arm-softmmu \
     --enable-plugins --disable-docs --disable-gtk --disable-sdl --disable-opengl \
     --disable-virglrenderer --disable-vnc --disable-spice --disable-curses \

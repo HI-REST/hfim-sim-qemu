@@ -13,6 +13,10 @@ needs, and a `manifest.yaml` that tells hfim-core how to use it.
 Platform packages (PolarFire U54 with HSS/OpenSBI/Zephyr) sit on top of
 this simulator and add their boards and firmware.
 
+QEMU is built with the fixes in `patches/` applied (see
+`patches/README.md`); today one, the SDHCI SDMA 64-bit destination fix
+the PolarFire SoC SD boot needs.
+
 History: the plugin was extracted from HFIM's `fim/plugins` on 2026-09-04
 with git filter-repo; the QEMU build recipe is the one HFIM's Dockerfile
 used.
