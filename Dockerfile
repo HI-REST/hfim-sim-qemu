@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libglib2.0-dev libpixman-1-dev libslirp-dev zlib1g-dev \
         git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-ARG QEMU_VERSION=9.2.3
+ARG QEMU_VERSION=9.2.4
 RUN git clone --depth 1 --branch v${QEMU_VERSION} \
         https://gitlab.com/qemu-project/qemu.git /tmp/qemu
 WORKDIR /tmp/qemu
