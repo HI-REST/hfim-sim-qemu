@@ -1,4 +1,4 @@
-# hfim-sim-qemu manifest. Read by hfim-core at campaign setup.
+# hfim-sim-qemu manifest. Read by hfim at campaign setup.
 name: hfim-sim-qemu
 description: >-
   Upstream QEMU 9.2.4 with the SD-card fix the PolarFire HSS needs; the virt
@@ -57,7 +57,7 @@ plugin_features:
   - instrument_range     # instrument_lo/instrument_hi: count only the program's code
 # Fixes in patches/ this build carries, by name. A board lists the ones it
 # needs under emulation.requires_qemu_patches in its board.yaml, and
-# hfim-core refuses to run it on a build without them.
+# hfim refuses to run it on a build without them.
 qemu_patches:
   - sdhci-v4-sdma        # 0001: SDHCI v4 64-bit SDMA address (PolarFire HSS SD boot)
 

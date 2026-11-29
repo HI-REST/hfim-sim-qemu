@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
 # SPDX-License-Identifier: MIT
 # Build the runtime image hfim-sim-qemu:<version> and register the package
-# so hfim-core can find it. A build with no registration is only half the
+# so hfim can find it. A build with no registration is only half the
 # job: hfim doctor and resolve_simulator() read ~/.hfim/simulators/, never
 # the image tag, so without this step doctor keeps reporting "not
 # installed" no matter how many times the image gets built.

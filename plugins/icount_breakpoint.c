@@ -90,7 +90,7 @@ static uint64_t target_pc = 0;              /* PC to count (0 = disabled) */
 static uint64_t target_pc_hits = 0;         /* Fire on this execution (1-based) */
 static uint64_t target_pc_count = 0;        /* Executions so far, all vCPUs */
 
-/* Hang-cutoff configuration (phase-S6, SOFIA-Hang parity).
+/* Hang-cutoff configuration (parity with SOFIA's Hang outcome).
  * A SECOND icount target, relative to the same checkpoint as target_icount.
  * When the post-injection run reaches hang_icount it means the benchmark ran
  * past factor x golden_icount without finishing -- the icount-deterministic
@@ -314,7 +314,7 @@ static void on_target_pc(unsigned int vcpu_index, void *userdata)
     }
 }
 
-/* Callback to check the hang cutoff (phase-S6).
+/* Callback to check the hang cutoff.
  *
  * Fires once when the per-vCPU instruction count reaches hang_icount. Writes
  * the hang_trigger file (so the campaign can distinguish an icount-hang from a
@@ -424,7 +424,7 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
                 insn, on_prearm_check, QEMU_PLUGIN_CB_NO_REGS, NULL);
         }
 
-        /* Register hang-cutoff callback (phase-S6) */
+        /* Register hang-cutoff callback */
         if (hang_icount > 0 && !hang_fired) {
             qemu_plugin_register_vcpu_insn_exec_cb(
                 insn, on_hang_check, QEMU_PLUGIN_CB_NO_REGS, NULL);

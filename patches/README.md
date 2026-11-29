@@ -6,7 +6,7 @@ manifest.yaml; a patch that no longer applies fails the build.
 
 Each fix has a name, listed under `qemu_patches` in manifest.yaml. A board
 that needs one names it under `emulation.requires_qemu_patches` in its
-board.yaml, and hfim-core will not run that board on a build without it.
+board.yaml, and hfim will not run that board on a build without it.
 A new patch adds its name there in the same commit.
 
 - `0001-sdhci-sdma-64bit-destination.patch` (`sdhci-v4-sdma`): SDHCI SDMA wrote to the low

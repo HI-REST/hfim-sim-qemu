@@ -1,7 +1,7 @@
 # icount_breakpoint
 
-The QEMU TCG plugin hfim-core loads to measure a golden run and to stop
-an injection run at its point. hfim-core builds the argument string; this
+The QEMU TCG plugin hfim loads to measure a golden run and to stop
+an injection run at its point. hfim builds the argument string; this
 lists what each argument does.
 
 ## What it does
@@ -51,7 +51,7 @@ The file says what fired: `instruction <n>`, `pc_hit <n>`, or
 
 A run that arms only `target_pc` skips the per-instruction counter, so it
 runs at full speed everywhere but that one PC. Unknown arguments are
-ignored, so a newer hfim-core talking to an older plugin degrades rather
+ignored, so a newer hfim talking to an older plugin degrades rather
 than fails.
 
 ## Build
@@ -62,7 +62,7 @@ Against the QEMU it will be loaded into (the plugin API is versioned):
 make -C plugins QEMU_BUILD_DIR=/path/to/qemu/build
 ```
 
-`install.sh` and the `Dockerfile` do this for the packaged QEMU. hfim-core
+`install.sh` and the `Dockerfile` do this for the packaged QEMU. hfim
 looks for the plugin in `<directory of qemu-system-*>/plugins/` first.
 
 Replace a deployed `.so` by writing a new file and renaming it over the
