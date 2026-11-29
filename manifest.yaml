@@ -26,6 +26,9 @@ archs:
 runtime:
   docker:
     image: hfim-sim-qemu:9.2.4
+    prebuilt:
+      ref: ghcr.io/hi-rest/hfim-sim-qemu@sha256:094dc8f46bba6bfe3082e1c64f7e7b9343d1d341021d8c8929bfc6c7196c45cc
+      platforms: [linux/amd64]
     binary:
       riscv64: /opt/qemu/bin/qemu-system-riscv64
       aarch64: /opt/qemu/bin/qemu-system-aarch64
