@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
+# SPDX-License-Identifier: MIT
+
 # hfim-sim-qemu runtime image: QEMU 9.2 (riscv64, aarch64, arm softmmu) with
 # plugins enabled, the FIM icount breakpoint plugin, gdb-multiarch and the
 # bare-metal cross toolchains the qemu-bare SDK target needs.

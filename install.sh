@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
+# SPDX-License-Identifier: MIT
 # Native install: build QEMU from source with plugins into a prefix and the
 # icount plugin against it. Requires QEMU's build dependencies (see the
 # Dockerfile's first stage for the Debian package list).

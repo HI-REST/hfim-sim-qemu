@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
+# SPDX-License-Identifier: MIT
+
 # Makefile for QEMU icount_breakpoint plugin
 #
 # This plugin must be built on the remote machine where QEMU is installed.

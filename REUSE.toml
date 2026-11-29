@@ -1,0 +1,13 @@
+version = 1
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 HI-REST and the HFIM contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "patches/*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = "The QEMU contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
