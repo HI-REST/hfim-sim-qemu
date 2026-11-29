@@ -1,0 +1,12 @@
+Third-party notices
+
+HFIM's own files in this repository are under the MIT License (LICENSE).
+The following paths keep the terms of their upstream projects.
+
+patches/
+  modifications of QEMU
+  Licence: GPL-2.0-or-later, as QEMU (https://www.qemu.org/docs/master/about/license.html). The patches are derived from QEMU source and are distributed under its terms.
+
+built image
+  QEMU, glib and a RISC-V toolchain
+  Licence: each under its upstream licence; the Dockerfile fetches them at build time and this repository does not contain their source.
