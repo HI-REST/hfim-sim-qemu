@@ -8,6 +8,7 @@
  * Build and run: make -C plugins test QEMU_BUILD_DIR=...
  * (QEMU's plugin API is stubbed below; the tests never reach it.)
  */
+#include <pthread.h>
 #include <sys/stat.h>
 
 #define usleep test_sleep
@@ -48,10 +49,29 @@ uint64_t qemu_plugin_u64_get(qemu_plugin_u64 entry, unsigned int vcpu_index)
 static int sleeps;
 static int release_on = -1;   /* poll on which the campaign releases */
 
+/* The hold of another vCPU (see the counted-stop checks): on poll 2 the
+ * campaign waits until that vCPU has taken its hit, and on poll 4, still
+ * before the release, notes whether it has gone on. */
+static bool probe_other = false;
+static volatile bool other_returned = false;
+static bool other_held_before_release = false;
+
 int test_sleep(useconds_t usec)
 {
     (void)usec;
-    if (++sleeps == release_on) {
+    ++sleeps;
+    if (probe_other && sleeps == 2) {
+        while (__atomic_load_n(&target_pc_count, __ATOMIC_SEQ_CST) < 4) {
+            pause_briefly();
+        }
+        for (int i = 0; i < 200; i++) {
+            pause_briefly();      /* 10 ms for it to run on, if it could */
+        }
+    }
+    if (probe_other && sleeps == 4) {
+        other_held_before_release = !other_returned;
+    }
+    if (sleeps == release_on) {
         unlink(trigger_file);
     }
     return 0;
@@ -119,6 +139,20 @@ static void pc_reset(void)
     pc_overshoot_at = 0;
     target_pc_hits = 3;
     target_pc_count = 0;
+    target_pc_last = 0;
+    hold_over = false;
+}
+
+/* Another vCPU: once the trigger has fired, it takes hit 4. */
+static void *other_vcpu(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&fired_recorded, __ATOMIC_SEQ_CST)) {
+        pause_briefly();
+    }
+    on_target_pc(1, NULL);
+    other_returned = true;
+    return NULL;
 }
 
 /* Hits 1 to 3 on vCPU 0 (the third fires, held, released on poll 5), then
@@ -218,6 +252,57 @@ int main(void)
     g_autofree char *ahead = read_all(witness_file);
     check(strcmp(ahead, "fired pc_hit 3\novershot pc_hit 4\nreleased\n") == 0,
           "a later hit counted before the fired record is written after it");
+
+    /* A counted stop (target_pc_last=6): the trigger fires on hit 3 and
+     * every later hit up to 6 is recorded, hit 7 is the overshoot, and
+     * nothing after it. */
+    g_snprintf(trigger_file, sizeof(trigger_file), "%s/pk.trigger", dir);
+    g_snprintf(witness_file, sizeof(witness_file), "%s/pk.witness", dir);
+    witness_fd = open(witness_file,
+                      O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    pc_reset();
+    target_pc_last = 6;
+    sleeps = 0;
+    release_on = 5;
+    for (int i = 0; i < 3; i++) {
+        on_target_pc(0, NULL);
+    }
+    for (int i = 0; i < 5; i++) {
+        on_target_pc(1, NULL);
+    }
+    close(witness_fd);
+    witness_fd = -1;
+    unlink(trigger_file);
+    g_autofree char *counted = read_all(witness_file);
+    check(strcmp(counted, "fired pc_hit 3\nreleased\nhit pc_hit 4\nhit pc_hit 5\n"
+                          "hit pc_hit 6\novershot pc_hit 7\n") == 0,
+          "a counted stop records every hit up to K and the hit past it");
+
+    /* While the trigger holds the vCPU that fired, another vCPU's later hit
+     * is recorded and that vCPU waits until the hold ends. */
+    g_snprintf(trigger_file, sizeof(trigger_file), "%s/ph.trigger", dir);
+    g_snprintf(witness_file, sizeof(witness_file), "%s/ph.witness", dir);
+    witness_fd = open(witness_file,
+                      O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    pc_reset();
+    target_pc_last = 6;
+    target_pc_count = 2;
+    sleeps = 0;
+    release_on = 5;
+    probe_other = true;
+    other_returned = false;
+    pthread_t other;
+    pthread_create(&other, NULL, other_vcpu, NULL);
+    on_target_pc(0, NULL);        /* hit 3: fires and holds */
+    pthread_join(other, NULL);
+    probe_other = false;
+    close(witness_fd);
+    witness_fd = -1;
+    unlink(trigger_file);
+    g_autofree char *held = read_all(witness_file);
+    check(other_held_before_release &&
+          strcmp(held, "fired pc_hit 3\nhit pc_hit 4\nreleased\n") == 0,
+          "another vCPU's later hit during the hold waits for the hold to end");
 
     /* A stop on the drawn hit records nothing more. */
     g_autofree char *exact = pc_trial(dir, -1);
