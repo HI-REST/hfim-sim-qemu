@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <qemu-plugin.h>
@@ -98,10 +99,15 @@ static bool triggered = false;              /* Whether trigger has fired */
  *                         machine, that means the pause landed past the
  *                         target (at the end of a translation block, or
  *                         after an expired hold).
- *   overshot pc_hit <n>   target_pc was hit again after the drawn hit,
- *                         on any vCPU (n is that hit, counted across vCPUs
- *                         like the drawn one): read before the campaign
- *                         resumes, the pause did not land on the drawn hit
+ *   hit pc_hit <n>        with target_pc_last=K: target_pc was hit again
+ *                         after the trigger, hit n <= K (counted across
+ *                         vCPUs like the trigger's), so the campaign knows
+ *                         the exact count wherever the machine stops
+ *   overshot pc_hit <n>   target_pc was hit past the last wanted hit (the
+ *                         drawn one, or K with target_pc_last=K), on any
+ *                         vCPU (n is that hit, counted across vCPUs like
+ *                         the drawn one): read before the campaign resumes
+ *                         or injects, the stop is past the wanted hit
  *   unverified <errno>    the hold ended and the trigger file could not be
  *                         checked (an error other than "no such file", such
  *                         as EACCES on its directory): no release is
@@ -133,8 +139,21 @@ static bool overshoot_seen = false;         /* Whether overshot was recorded */
 static uint64_t target_pc = 0;              /* PC to count (0 = disabled) */
 static uint64_t target_pc_hits = 0;         /* Fire on this execution (1-based) */
 static uint64_t target_pc_count = 0;        /* Executions so far, all vCPUs */
-static uint64_t pc_overshoot_at = 0;        /* Hit target_pc_hits + 1, once taken */
+static uint64_t pc_overshoot_at = 0;        /* Hit target_pc_last + 1, once taken */
 static bool fired_recorded = false;          /* "fired" is in the witness */
+/* Counted PC-hit stop (argument target_pc_last=<K>, opt-in). The trigger
+ * fires a little before the hit the campaign wants (target_pc_hits = K - m)
+ * and the campaign counts the last hits itself, one machine stop each. For
+ * that it has to know the exact count where the machine paused and where
+ * it stopped, so every hit after the trigger, up to K, is recorded as
+ * "hit pc_hit <n>", and hit K+1 as "overshot pc_hit <K+1>". While the
+ * trigger holds the vCPU that fired, a vCPU that takes a later hit waits
+ * for the hold to end: under MTTCG the other vCPUs run on during the hold,
+ * and without the wait one of them could run thousands of hits past K
+ * before the pause lands. 0 = off: the overshoot record is the hit after
+ * target_pc_hits and nothing waits, as before. */
+static uint64_t target_pc_last = 0;
+static bool hold_over = false;               /* The trigger's hold has ended */
 
 /* Hang-cutoff configuration (parity with SOFIA's Hang outcome).
  * A SECOND icount target, relative to the same checkpoint as target_icount.
@@ -371,6 +390,7 @@ static void fire_trigger(const char *what, uint64_t count)
     for (int i = 0; i < 2000; i++) {
         if (trigger_gone(trigger_file) == 1) {
             witness_record("released\n");
+            __atomic_store_n(&hold_over, true, __ATOMIC_SEQ_CST);
             return;  /* Trigger file removed = Python acknowledged */
         }
         usleep(1000);  /* 1ms */
@@ -379,6 +399,7 @@ static void fire_trigger(const char *what, uint64_t count)
     int gone = trigger_gone(trigger_file);
     if (gone == 1) {
         witness_record("released\n");
+        __atomic_store_n(&hold_over, true, __ATOMIC_SEQ_CST);
         return;
     }
     if (gone < 0) {
@@ -392,12 +413,14 @@ static void fire_trigger(const char *what, uint64_t count)
             "[icount] TRIGGER %s %" PRIu64 " release unverified: %s\n",
             what, count, g_strerror(err));
         qemu_plugin_outs(note);
+        __atomic_store_n(&hold_over, true, __ATOMIC_SEQ_CST);
         return;
     }
 
     /* Nobody released the hold: the vCPU runs on from here, and wherever
      * a later pause lands is not the instruction that fired. Say so. */
     witness_record("expired\n");
+    __atomic_store_n(&hold_over, true, __ATOMIC_SEQ_CST);
     g_autofree gchar *note = g_strdup_printf(
         "[icount] TRIGGER %s %" PRIu64 " hold expired\n", what, count);
     qemu_plugin_outs(note);
@@ -451,6 +474,14 @@ static void record_pc_overshoot(void)
     witness_record(rec);
 }
 
+/* Wait about 50 us (not usleep: the tests replace that with the campaign's
+ * scheduler). */
+static void pause_briefly(void)
+{
+    struct timespec ts = { 0, 50000 };
+    nanosleep(&ts, NULL);
+}
+
 static void on_target_pc(unsigned int vcpu_index, void *userdata)
 {
     (void)vcpu_index;
@@ -463,13 +494,31 @@ static void on_target_pc(unsigned int vcpu_index, void *userdata)
         fire_trigger("pc_hit", n);
         return;
     }
-    /* The next hit after the drawn one, counted like it on any vCPU: the
-     * vCPU that fired can park while another takes the later hits. Before
-     * the campaign resumes the machine (it reads the witness first), the
-     * pause did not land on the drawn hit. */
-    if (n == target_pc_hits + 1 && witness_fd >= 0) {
+    if (n <= target_pc_hits || witness_fd < 0) {
+        return;
+    }
+    uint64_t last = target_pc_last ? target_pc_last : target_pc_hits;
+    if (target_pc_last != 0 && n <= last) {
+        /* After "fired", which the vCPU that fired is about to write. */
+        while (!__atomic_load_n(&fired_recorded, __ATOMIC_SEQ_CST)) {
+            pause_briefly();
+        }
+        g_autofree gchar *rec = g_strdup_printf("hit pc_hit %" PRIu64 "\n", n);
+        witness_record(rec);
+    }
+    /* The next hit after the last one wanted, counted like it on any vCPU:
+     * the vCPU that fired can park while another takes the later hits.
+     * Before the campaign resumes the machine (it reads the witness
+     * first), the pause did not land where it was asked. */
+    if (n == last + 1) {
         __atomic_store_n(&pc_overshoot_at, n, __ATOMIC_SEQ_CST);
         record_pc_overshoot();
+    }
+    /* A counted stop: this vCPU goes no further until the hold ends. */
+    if (target_pc_last != 0) {
+        while (!__atomic_load_n(&hold_over, __ATOMIC_SEQ_CST)) {
+            pause_briefly();
+        }
     }
 }
 
@@ -706,6 +755,9 @@ static void parse_args(int argc, char **argv)
         } else if (g_str_has_prefix(arg, "target_pc_hits=")) {
             char *value = strchr(arg, '=') + 1;
             target_pc_hits = strtoull(value, NULL, 10); /* Parse as decimal */
+        } else if (g_str_has_prefix(arg, "target_pc_last=")) {
+            char *value = strchr(arg, '=') + 1;
+            target_pc_last = strtoull(value, NULL, 10); /* Parse as decimal */
         } else if (g_str_has_prefix(arg, "trigger=")) {
             char *value = strchr(arg, '=') + 1;
             strncpy(trigger_file, value, sizeof(trigger_file) - 1);

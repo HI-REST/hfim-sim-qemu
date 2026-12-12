@@ -54,8 +54,12 @@ gets one record a line:
   the machine, it means the pause landed past the target, for example at
   the end of a translation block. The check stays on every instruction
   until it fires once, and works with and without `-icount`.
+- `hit pc_hit <n>`: with `target_pc_last=<K>`, `target_pc` was hit again
+  after the trigger, hit `n <= K`, counted over every vCPU like the
+  trigger's. One record per hit, always after `fired`, so the campaign
+  knows the exact count wherever the machine pauses or stops.
 - `overshot pc_hit <n>`: with `target_pc`, `target_pc` was hit again after
-  the drawn hit, on any vCPU. The hit count spans every vCPU, and so does
+  the drawn hit (after hit `K` with `target_pc_last=<K>`), on any vCPU. The hit count spans every vCPU, and so does
   this check: `n` is the next hit after the drawn one, so a vCPU that
   fires and parks while another takes the later hits is caught too. The
   target-PC callback stays armed after the trigger until this is
@@ -87,6 +91,7 @@ that does not ask for the witness sees the plugin as before.
 | `instrument_lo=<hex>`, `instrument_hi=<hex>` | attach the per-PC callback only to `[lo, hi)`, the program's code. The histogram is the same (nothing else runs inside the window); firmware that runs before the program does not pay for it |
 | `target_icount=<n>`, `trigger=<path>` | fire on that instruction count |
 | `target_pc=<hex>`, `target_pc_hits=<n>`, `trigger=<path>` | fire on the n-th execution of that PC, counted over every vCPU |
+| `target_pc_last=<K>` (with `witness`) | a counted stop: the trigger fires a little before hit `K`, every later hit up to `K` is recorded (`hit pc_hit <n>`) and hit `K+1` is the overshoot. While the trigger holds its vCPU, a vCPU that takes a later hit waits for the hold to end, so the other vCPUs add at most one hit each before the pause |
 | `witness=<path>` | record where a trigger's stop really landed (see above) |
 | `prearm_icount=<n>`, `prearm_file=<path>` | signal ahead of `target_icount` without stopping |
 | `hang_icount=<n>`, `hang_trigger=<path>` | past that count, write the file and end QEMU (hang cutoff) |

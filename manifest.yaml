@@ -60,6 +60,7 @@ plugin_features:
   - pc_hit_trigger       # target_pc/target_pc_hits: fire on the K-th execution of a PC
   - instrument_range     # instrument_lo/instrument_hi: count only the program's code
   - stop_witness         # witness=<path>: where the trigger's stop really landed
+  - pc_hit_count         # target_pc_last=<K>: every hit after the trigger recorded up to K
 # Fixes in patches/ this build carries, by name. A board lists the ones it
 # needs under emulation.requires_qemu_patches in its board.yaml, and
 # hfim refuses to run it on a build without them.
