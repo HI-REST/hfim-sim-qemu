@@ -36,17 +36,30 @@ the file, which it does once it has paused the VM over QMP. Conditions:
 The file says what fired: `instruction <n>`, `pc_hit <n>`, or
 `fim_exit <n>` when the program reached `fim_exit` before an armed PC hit.
 
-Two sibling files witness where the machine really stopped, so the
-campaign can refuse a stop that did not land on the instruction that
-fired. Both hold `<what> <n>`:
+With `witness=<path>`, the plugin also says where the machine really
+stopped, so the campaign can refuse a stop that did not land on the
+instruction that fired. The file is opened (created, truncated) when the
+plugin is installed and stays open; if it cannot be opened, or the path
+does not fit, the plugin refuses to install and QEMU does not start. It
+gets one record a line:
 
-- `<trigger>.expired`: the 2 s hold ran out with the trigger file still
-  there, so the vCPU ran on from the instruction that fired.
-- `<trigger>.overshot`: with `target_icount`, an instruction after the one
-  that fired started executing (count `n`). Read before the campaign
-  resumes the machine, it means the pause landed past the target, for
-  example at the end of a translation block. The check stays on every
-  instruction until it fires once, and works with and without `-icount`.
+- `fired <what> <n>`: written before the trigger file, so it is there
+  whenever the trigger is.
+- `released`: the campaign removed the trigger file within the 2 s hold
+  (including during the last poll's sleep).
+- `expired`: the hold ran out with the trigger file still there, so the
+  vCPU ran on from the instruction that fired.
+- `overshot <n>`: with `target_icount`, an instruction after the one that
+  fired started executing (count `n`). Read before the campaign resumes
+  the machine, it means the pause landed past the target, for example at
+  the end of a translation block. The check stays on every instruction
+  until it fires once, and works with and without `-icount`.
+
+A stop is good only on `fired` and `released` with neither of the other
+two: a missing record never reads as a good stop. A record that cannot be
+written (a full disk) prints `[icount] WITNESS write failed` on the plugin
+log. Without `witness=` nothing is written and nothing changes, so a host
+that does not ask for the witness sees the plugin as before.
 
 ## Arguments
 
@@ -57,6 +70,7 @@ fired. Both hold `<what> <n>`:
 | `instrument_lo=<hex>`, `instrument_hi=<hex>` | attach the per-PC callback only to `[lo, hi)`, the program's code. The histogram is the same (nothing else runs inside the window); firmware that runs before the program does not pay for it |
 | `target_icount=<n>`, `trigger=<path>` | fire on that instruction count |
 | `target_pc=<hex>`, `target_pc_hits=<n>`, `trigger=<path>` | fire on the n-th execution of that PC, counted over every vCPU |
+| `witness=<path>` | record where a trigger's stop really landed (see above) |
 | `prearm_icount=<n>`, `prearm_file=<path>` | signal ahead of `target_icount` without stopping |
 | `hang_icount=<n>`, `hang_trigger=<path>` | past that count, write the file and end QEMU (hang cutoff) |
 | `mode=`, `target=` | old arguments, ignored |
@@ -76,6 +90,9 @@ make -C plugins QEMU_BUILD_DIR=/path/to/qemu/build
 
 `install.sh` and the `Dockerfile` do this for the packaged QEMU. hfim
 looks for the plugin in `<directory of qemu-system-*>/plugins/` first.
+
+`make -C plugins test` builds and runs the unit tests of the stop
+witness against the plugin source.
 
 Replace a deployed `.so` by writing a new file and renaming it over the
 old one, not by copying onto it: a running QEMU has the old one mapped.

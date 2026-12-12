@@ -42,7 +42,7 @@ ALL_CFLAGS = $(CFLAGS) $(QEMU_CFLAGS) $(GLIB_CFLAGS)
 ALL_LDFLAGS = $(LDFLAGS) $(GLIB_LIBS)
 
 # Build targets
-.PHONY: all clean install help
+.PHONY: all clean install help test
 
 all: $(PLUGIN_SO)
 
@@ -55,9 +55,16 @@ $(PLUGIN_SO): $(OBJS)
 	@echo "  CC      $@"
 	@$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
+# Unit tests of the plugin source (the stop witness), linked against stubs
+# of QEMU's plugin API that the tests never reach.
+test: tests/test_witness.c $(SRCS)
+	@$(CC) $(ALL_CFLAGS) -Wno-unused-function -o tests/test_witness \
+		tests/test_witness.c $(GLIB_LIBS)
+	@./tests/test_witness
+
 clean:
 	@echo "Cleaning plugin build artifacts..."
-	@rm -f $(OBJS) $(PLUGIN_SO)
+	@rm -f $(OBJS) $(PLUGIN_SO) tests/test_witness
 	@echo "Clean complete."
 
 install: $(PLUGIN_SO)
@@ -73,6 +80,7 @@ help:
 	@echo "  all      - Build the plugin (default)"
 	@echo "  clean    - Remove build artifacts"
 	@echo "  install  - Install plugin to QEMU plugin directory"
+	@echo "  test     - Build and run the plugin's unit tests"
 	@echo "  help     - Show this help message"
 	@echo ""
 	@echo "Usage:"
