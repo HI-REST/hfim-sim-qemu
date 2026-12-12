@@ -91,10 +91,10 @@ that does not ask for the witness sees the plugin as before.
 | Argument | Meaning |
 |---|---|
 | `output=<path>` | write the counts JSON there on exit |
-| `fim_init_addr=<hex>`, `fim_exit_addr=<hex>` | the window; with both, the per-PC histogram is on. With `target_pc`, hits count only inside `[fim_init, fim_exit)`, the golden histogram's window: a target at either marker's address is counted after the marker, as the histogram counts it. fim_exit closes the window on every vCPU before its own trigger or record: a hit another vCPU takes after it is not counted, so `fired fim_exit <n>` and `closed pc_hit <n>` carry the final count |
+| `fim_init_addr=<hex>`, `fim_exit_addr=<hex>` | the window; with both, the per-PC histogram is on. With `target_pc`, hits count only inside `[fim_init, fim_exit)`, the golden histogram's window: a target at either marker's address is counted after the marker, as the histogram counts it. The first vCPU to reach fim_exit closes the window on every vCPU before its own trigger or record, and only that one handles it: a hit another vCPU takes after it is not counted, so `fired fim_exit <n>` and `closed pc_hit <n>` carry the final count |
 | `instrument_lo=<hex>`, `instrument_hi=<hex>` | attach the per-PC callback only to `[lo, hi)`, the program's code. The histogram is the same (nothing else runs inside the window); firmware that runs before the program does not pay for it |
 | `target_icount=<n>`, `trigger=<path>` | fire on that instruction count |
-| `target_pc=<hex>`, `target_pc_hits=<n>`, `trigger=<path>` | fire on the n-th execution of that PC, counted over every vCPU |
+| `target_pc=<hex>`, `target_pc_hits=<n>`, `trigger=<path>` | fire on the n-th execution of that PC, counted over every vCPU; n counts from 1, and a `target_pc` without it is refused at install |
 | `target_pc_last=<K>` (with `witness`) | a counted stop: the trigger fires a little before hit `K`, every later hit up to `K` is recorded (`hit pc_hit <n>`) and hit `K+1` is the overshoot. While the trigger holds its vCPU, a vCPU that takes a later hit waits for the hold to end, so the other vCPUs add at most one hit each before the pause |
 | `witness=<path>` | record where a trigger's stop really landed (see above) |
 | `prearm_icount=<n>`, `prearm_file=<path>` | signal ahead of `target_icount` without stopping |
