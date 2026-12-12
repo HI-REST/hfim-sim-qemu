@@ -66,6 +66,10 @@ gets one record a line:
   recorded, once, always after `fired`. Read before the campaign resumes,
   it means the pause did not land on the drawn hit, so the campaign
   refuses the stop with or without a precise setting.
+- `closed pc_hit <n>`: with `target_pc`, after the trigger the window
+  closed (the first `fim_exit`) with `n` hits counted. Hits after it are
+  not counted, as in the golden's window, and a stop after it is outside
+  the window, so the campaign refuses it.
 - `unverified <reason>`: the hold ended and the trigger file could not be
   checked (an error other than "no such file", such as no search
   permission on its directory). Only a missing file counts as a release,
@@ -87,7 +91,7 @@ that does not ask for the witness sees the plugin as before.
 | Argument | Meaning |
 |---|---|
 | `output=<path>` | write the counts JSON there on exit |
-| `fim_init_addr=<hex>`, `fim_exit_addr=<hex>` | the window; with both, the per-PC histogram is on. With `target_pc`, hits count only after `fim_init` |
+| `fim_init_addr=<hex>`, `fim_exit_addr=<hex>` | the window; with both, the per-PC histogram is on. With `target_pc`, hits count only inside `[fim_init, fim_exit)`, the golden histogram's window: a target at either marker's address is counted after the marker, as the histogram counts it |
 | `instrument_lo=<hex>`, `instrument_hi=<hex>` | attach the per-PC callback only to `[lo, hi)`, the program's code. The histogram is the same (nothing else runs inside the window); firmware that runs before the program does not pay for it |
 | `target_icount=<n>`, `trigger=<path>` | fire on that instruction count |
 | `target_pc=<hex>`, `target_pc_hits=<n>`, `trigger=<path>` | fire on the n-th execution of that PC, counted over every vCPU |
