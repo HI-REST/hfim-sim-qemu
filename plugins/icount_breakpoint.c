@@ -461,6 +461,11 @@ static void plugin_exit(qemu_plugin_id_t id, void *p)
     fprintf(fp, "  \"fim_init_icount\": %" PRIu64 ",\n", fim_init_icount);
     fprintf(fp, "  \"fim_exit_icount\": %" PRIu64 ",\n", fim_exit_icount);
     fprintf(fp, "  \"total_instructions_raw\": %" PRIu64 ",\n", total_raw);
+    /* The counts above sum every vCPU, while a target ordinal is compared
+     * with one vCPU's own count: the two are one domain only on a one-hart
+     * machine. The campaign refuses an icount target when this is above 1,
+     * whatever the configuration said about the hart count. */
+    fprintf(fp, "  \"num_vcpus\": %d,\n", qemu_plugin_num_vcpus());
 
     /* Per-PC window histogram (W4): {"0x80000034": 4096, ...}. Empty object
      * when window counting was disabled or the window never executed -- the
