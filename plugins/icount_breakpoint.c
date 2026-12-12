@@ -80,6 +80,24 @@ static uint64_t target_icount = 0;          /* Target instruction count (0 = dis
 static char trigger_file[256] = {0};        /* Trigger file path */
 static bool triggered = false;              /* Whether trigger has fired */
 
+/* Stop witness. The trigger holds the vCPU so the campaign can pause the
+ * machine on the instruction that fired, but only for 2 s, and the pause
+ * is a request the vCPU honours where it next checks for one. Two sibling
+ * files of the trigger say what really happened, so the campaign can
+ * refuse a stop that did not land where it asked:
+ *   <trigger>.expired   the hold ran out with the trigger file still there
+ *                       (nobody released it; the vCPU ran on)
+ *   <trigger>.overshot  "instruction <count>": an instruction after the one
+ *                       that fired started executing. Before the campaign
+ *                       resumes the machine, that means the pause landed
+ *                       past the target (at the end of a translation block,
+ *                       or after an expired hold).
+ * The overshoot check stays on every instruction until it fires once, so
+ * it also covers code first translated after the trigger. It works the
+ * same with and without -icount. */
+static uint64_t fired_count = 0;            /* Count the trigger fired at */
+static bool overshoot_seen = false;         /* Whether .overshot was written */
+
 /* PC-hit trigger: fire the same trigger (file + held vCPU) on the
  * target_pc_hits-th execution of target_pc, counted over every vCPU. This
  * is the breakpoint-mode hit instance K counted inside QEMU: a gdb ignore
@@ -241,6 +259,23 @@ static void on_prearm_check(unsigned int vcpu_index, void *userdata)
     }
 }
 
+/* Write "<what> <count>\n" to path. Best effort: a witness that cannot be
+ * written is simply missing, and the campaign treats that as unverified. */
+static void write_witness(const char *path, const char *what, uint64_t count)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return;
+    }
+    char buf[96];
+    int len = snprintf(buf, sizeof(buf), "%s %" PRIu64 "\n", what, count);
+    if (len > 0) {
+        ssize_t w = write(fd, buf, len);
+        (void)w;
+    }
+    close(fd);
+}
+
 /* Callback to check if target instruction count is reached */
 /* Write the trigger file and hold this vCPU until the campaign removes it
  * (or 2 s pass). Shared by the icount and the PC-hit trigger. */
@@ -278,21 +313,41 @@ static void fire_trigger(const char *what, uint64_t count)
      */
     for (int i = 0; i < 2000; i++) {
         if (access(trigger_file, F_OK) != 0) {
-            break;  /* Trigger file removed = Python acknowledged */
+            return;  /* Trigger file removed = Python acknowledged */
         }
         usleep(1000);  /* 1ms */
     }
+
+    /* Nobody released the hold: the vCPU runs on from here, and wherever
+     * a later pause lands is not the instruction that fired. Say so. */
+    g_autofree gchar *expired = g_strdup_printf("%s.expired", trigger_file);
+    write_witness(expired, what, count);
+    g_autofree gchar *note = g_strdup_printf(
+        "[icount] TRIGGER %s %" PRIu64 " hold expired\n", what, count);
+    qemu_plugin_outs(note);
 }
 
 static void on_target_check(unsigned int vcpu_index, void *userdata)
 {
     (void)userdata;
-    if (triggered) {
+    if (overshoot_seen) {
         return;
     }
 
     uint64_t count = qemu_plugin_u64_get(insn_count, vcpu_index);
+    if (triggered) {
+        /* A later instruction is starting: the stop did not land on the
+         * one that fired (or the campaign has resumed; it reads this file
+         * before it does). */
+        if (count > fired_count) {
+            overshoot_seen = true;
+            g_autofree gchar *path = g_strdup_printf("%s.overshot", trigger_file);
+            write_witness(path, "instruction", count);
+        }
+        return;
+    }
     if (count >= target_icount) {
+        fired_count = count;
         fire_trigger("instruction", count);
     }
 }
@@ -412,8 +467,9 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
             }
         }
 
-        /* Register target check callback (trigger mode) */
-        if (target_icount > 0 && !triggered) {
+        /* Register target check callback (trigger mode); after the trigger
+         * it is the overshoot check, until that has fired */
+        if (target_icount > 0 && !overshoot_seen) {
             qemu_plugin_register_vcpu_insn_exec_cb(
                 insn, on_target_check, QEMU_PLUGIN_CB_NO_REGS, NULL);
         }

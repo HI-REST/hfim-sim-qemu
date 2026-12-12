@@ -36,6 +36,18 @@ the file, which it does once it has paused the VM over QMP. Conditions:
 The file says what fired: `instruction <n>`, `pc_hit <n>`, or
 `fim_exit <n>` when the program reached `fim_exit` before an armed PC hit.
 
+Two sibling files witness where the machine really stopped, so the
+campaign can refuse a stop that did not land on the instruction that
+fired. Both hold `<what> <n>`:
+
+- `<trigger>.expired`: the 2 s hold ran out with the trigger file still
+  there, so the vCPU ran on from the instruction that fired.
+- `<trigger>.overshot`: with `target_icount`, an instruction after the one
+  that fired started executing (count `n`). Read before the campaign
+  resumes the machine, it means the pause landed past the target, for
+  example at the end of a translation block. The check stays on every
+  instruction until it fires once, and works with and without `-icount`.
+
 ## Arguments
 
 | Argument | Meaning |
