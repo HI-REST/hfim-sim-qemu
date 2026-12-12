@@ -111,6 +111,41 @@ static char *fire_once(const char *dir, int release)
     return read_all(witness_file);
 }
 
+static void pc_reset(void)
+{
+    triggered = false;
+    overshoot_seen = false;
+    fired_recorded = false;
+    pc_overshoot_at = 0;
+    target_pc_hits = 3;
+    target_pc_count = 0;
+}
+
+/* Hits 1 to 3 on vCPU 0 (the third fires, held, released on poll 5), then
+ * later hits on vCPU `later` (-1: none, the pause landed on the hit). */
+static char *pc_trial(const char *dir, int later)
+{
+    g_snprintf(trigger_file, sizeof(trigger_file), "%s/pc.trigger", dir);
+    g_snprintf(witness_file, sizeof(witness_file), "%s/pc.witness", dir);
+    witness_fd = open(witness_file,
+                      O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    pc_reset();
+    sleeps = 0;
+    release_on = 5;
+    on_target_pc(0, NULL);
+    on_target_pc(0, NULL);
+    on_target_pc(0, NULL);
+    if (later >= 0) {
+        for (int i = 0; i < 4; i++) {
+            on_target_pc((unsigned int)later, NULL);
+        }
+    }
+    close(witness_fd);
+    witness_fd = -1;
+    unlink(trigger_file);
+    return read_all(witness_file);
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/witness-test-XXXXXX";
@@ -152,36 +187,44 @@ int main(void)
           && strstr(unknown, "released") == NULL,
           "a trigger that still cannot be checked is recorded unverified");
 
-    /* A PC-hit stop that came late: the vCPU that fired runs on and
-     * reaches target_pc again before the pause lands. That repeat hit is
-     * recorded (once), so the campaign refuses the stop whatever its
-     * precision setting; a hit on another vCPU is not the fired one. */
-    g_snprintf(trigger_file, sizeof(trigger_file), "%s/pc.trigger", dir);
-    g_snprintf(witness_file, sizeof(witness_file), "%s/pc.witness", dir);
+    /* PC-hit stops. The hit count spans every vCPU, and so does the check
+     * for a hit past the drawn one: the first such hit is recorded once,
+     * whichever vCPU takes it. */
+    g_autofree char *late = pc_trial(dir, 0);
+    check(strcmp(late, "fired pc_hit 3\nreleased\novershot pc_hit 4\n") == 0,
+          "the next hit after the drawn one is recorded, once");
+
+    /* The vCPU that fired parks and never comes back; another vCPU takes
+     * every later hit before the pause lands. */
+    g_autofree char *handoff = pc_trial(dir, 1);
+    check(strcmp(handoff, "fired pc_hit 3\nreleased\novershot pc_hit 4\n") == 0,
+          "a later hit on another vCPU, after the firing vCPU parks, is recorded");
+
+    /* The next hit is counted on another vCPU before the vCPU that fired
+     * has written its record: it is written right after "fired". */
+    g_snprintf(trigger_file, sizeof(trigger_file), "%s/pe.trigger", dir);
+    g_snprintf(witness_file, sizeof(witness_file), "%s/pe.witness", dir);
     witness_fd = open(witness_file,
                       O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
-    triggered = false;
-    overshoot_seen = false;
-    target_pc_hits = 3;
-    target_pc_count = 0;
+    pc_reset();
+    target_pc_count = 3;          /* hit 3 counted, its vCPU not yet recording */
+    on_target_pc(1, NULL);        /* hit 4 on another vCPU */
     sleeps = 0;
     release_on = 5;
-    on_target_pc(0, NULL);
-    on_target_pc(0, NULL);
-    on_target_pc(0, NULL);       /* fires, held, released on poll 5 */
-    on_target_pc(1, NULL);       /* another vCPU */
-    on_target_pc(0, NULL);       /* the fired vCPU, past its hit */
-    on_target_pc(0, NULL);
+    fire_trigger("pc_hit", 3);    /* the vCPU that took hit 3 */
     close(witness_fd);
     witness_fd = -1;
     unlink(trigger_file);
-    g_autofree char *pc = read_all(witness_file);
-    check(strcmp(pc, "fired pc_hit 3\nreleased\novershot pc_hit 5\n") == 0,
-          "a repeat hit of target_pc after the PC-hit fired is recorded");
-    triggered = false;
-    overshoot_seen = false;
+    g_autofree char *ahead = read_all(witness_file);
+    check(strcmp(ahead, "fired pc_hit 3\novershot pc_hit 4\nreleased\n") == 0,
+          "a later hit counted before the fired record is written after it");
+
+    /* A stop on the drawn hit records nothing more. */
+    g_autofree char *exact = pc_trial(dir, -1);
+    check(strcmp(exact, "fired pc_hit 3\nreleased\n") == 0,
+          "a stop on the drawn hit has no overshoot record");
+    pc_reset();
     target_pc_hits = 0;
-    target_pc_count = 0;
 
     /* The hang cutoff is recorded in this launch's witness, before the
      * marker and the log line (a -D log can be shared or renamed). */
