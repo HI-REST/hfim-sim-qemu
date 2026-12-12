@@ -143,6 +143,10 @@ static bool overshoot_seen = false;         /* Whether overshot was recorded */
 static uint64_t target_pc = 0;              /* PC to count (0 = disabled) */
 static uint64_t target_pc_hits = 0;         /* Fire on this execution (1-based) */
 static uint64_t target_pc_count = 0;        /* Executions so far, all vCPUs */
+/* Set in target_pc_count when fim_exit closes the window: a hit admitted
+ * after it is refused by the same atomic step that would count it, so the
+ * count fim_exit reads is final on every vCPU. */
+#define PC_WINDOW_CLOSED (UINT64_C(1) << 63)
 static uint64_t pc_overshoot_at = 0;        /* Hit target_pc_last + 1, once taken */
 static bool fired_recorded = false;          /* "fired" is in the witness */
 /* Counted PC-hit stop (argument target_pc_last=<K>, opt-in). The trigger
@@ -232,31 +236,39 @@ static void on_fim_exit_exec(unsigned int vcpu_index, void *userdata)
 {
     (void)vcpu_index;
     (void)userdata;
-    if (!fim_exit_seen) {
-        /* The program finished before the armed PC-hit came: say so through
-         * the trigger file, so the campaign draws another point instead of
-         * waiting out its timeout on a machine that never exits. */
-        if (target_pc != 0 && !triggered) {
-            fire_trigger("fim_exit", target_pc_count);
-        } else if (target_pc != 0 && witness_fd >= 0) {
-            /* After the trigger the window can still close before the
-             * campaign's stop (a guest whose timing the hold changed): say
-             * so, with the count, so that stop is not taken as in it. */
-            while (!__atomic_load_n(&fired_recorded, __ATOMIC_SEQ_CST)) {
-                pause_briefly();
-            }
-            g_autofree gchar *rec = g_strdup_printf(
-                "closed pc_hit %" PRIu64 "\n",
-                __atomic_load_n(&target_pc_count, __ATOMIC_SEQ_CST));
-            witness_record(rec);
-        }
-        __atomic_store_n(&fim_exit_seen, true, __ATOMIC_SEQ_CST);
-        fim_exit_icount = get_total_insn_count();
-        window_active = false;
-        g_autofree gchar *out = g_strdup_printf(
-            "[icount] fim_exit at instruction %" PRIu64 "\n", fim_exit_icount);
-        qemu_plugin_outs(out);
+    if (__atomic_exchange_n(&fim_exit_seen, true, __ATOMIC_SEQ_CST)) {
+        return;
     }
+    /* Close the window first and read the final count in the same step:
+     * another vCPU's hit is counted before this or refused after it, also
+     * while this vCPU waits below on the campaign. */
+    uint64_t hits = 0;
+    if (target_pc != 0) {
+        hits = __atomic_fetch_or(&target_pc_count, PC_WINDOW_CLOSED,
+                                 __ATOMIC_SEQ_CST) & ~PC_WINDOW_CLOSED;
+    }
+    /* The program finished before the armed PC-hit came: say so through
+     * the trigger file, so the campaign draws another point instead of
+     * waiting out its timeout on a machine that never exits. A count
+     * that reached the trigger fired (or is firing) on that hit. */
+    if (target_pc != 0 && hits < target_pc_hits && !triggered) {
+        fire_trigger("fim_exit", hits);
+    } else if (target_pc != 0 && witness_fd >= 0) {
+        /* After the trigger the window can still close before the
+         * campaign's stop (a guest whose timing the hold changed): say
+         * so, with the count, so that stop is not taken as in it. */
+        while (!__atomic_load_n(&fired_recorded, __ATOMIC_SEQ_CST)) {
+            pause_briefly();
+        }
+        g_autofree gchar *rec = g_strdup_printf(
+            "closed pc_hit %" PRIu64 "\n", hits);
+        witness_record(rec);
+    }
+    fim_exit_icount = get_total_insn_count();
+    window_active = false;
+    g_autofree gchar *out = g_strdup_printf(
+        "[icount] fim_exit at instruction %" PRIu64 "\n", fim_exit_icount);
+    qemu_plugin_outs(out);
 }
 
 /* Callback to record a per-PC hit while the injection window is active (W4).
@@ -504,14 +516,19 @@ static void on_target_pc(unsigned int vcpu_index, void *userdata)
     (void)vcpu_index;
     (void)userdata;
     /* Only hits inside [fim_init, fim_exit) count, as in the golden's
-     * histogram: the markers' callbacks run first on a shared address. */
+     * histogram: the markers' callbacks run first on a shared address,
+     * and a hit on another vCPU after fim_exit is refused atomically. */
     if (fim_init_addr != 0 && !fim_init_seen) {
         return;
     }
-    if (fim_exit_addr != 0 && __atomic_load_n(&fim_exit_seen, __ATOMIC_SEQ_CST)) {
-        return;
-    }
-    uint64_t n = __atomic_add_fetch(&target_pc_count, 1, __ATOMIC_SEQ_CST);
+    uint64_t c = __atomic_load_n(&target_pc_count, __ATOMIC_SEQ_CST);
+    do {
+        if (c & PC_WINDOW_CLOSED) {
+            return;
+        }
+    } while (!__atomic_compare_exchange_n(&target_pc_count, &c, c + 1, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    uint64_t n = c + 1;
     if (n == target_pc_hits && !triggered) {
         fire_trigger("pc_hit", n);
         return;

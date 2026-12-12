@@ -55,6 +55,8 @@ static int release_on = -1;   /* poll on which the campaign releases */
 static bool probe_other = false;
 static volatile bool other_returned = false;
 static bool other_held_before_release = false;
+static bool exit_hold_probe = false;
+static volatile bool late_hits_done = false;
 
 int test_sleep(useconds_t usec)
 {
@@ -70,6 +72,13 @@ int test_sleep(useconds_t usec)
     }
     if (probe_other && sleeps == 4) {
         other_held_before_release = !other_returned;
+    }
+    if (exit_hold_probe && sleeps == 2) {
+        /* While fim_exit's trigger holds its vCPU, another vCPU takes its
+         * hits: give it 20 ms to count them, if it could. */
+        for (int i = 0; i < 400 && !late_hits_done; i++) {
+            pause_briefly();
+        }
     }
     if (sleeps == release_on) {
         unlink(trigger_file);
@@ -144,6 +153,24 @@ static void pc_reset(void)
     target_pc = 0;
     fim_exit_addr = 0;
     fim_exit_seen = false;
+}
+
+/* Another vCPU takes two hits after fim_exit. */
+static void *two_late_hits(void *arg)
+{
+    (void)arg;
+    on_target_pc(1, NULL);
+    on_target_pc(1, NULL);
+    late_hits_done = true;
+    return NULL;
+}
+
+/* fim_exit on one vCPU, held by its trigger. */
+static void *exit_vcpu(void *arg)
+{
+    (void)arg;
+    on_fim_exit_exec(0, NULL);
+    return NULL;
 }
 
 /* Another vCPU: once the trigger has fired, it takes hit 4. */
@@ -280,8 +307,44 @@ int main(void)
     unlink(trigger_file);
     g_autofree char *closed = read_all(witness_file);
     check(strcmp(closed, "fired pc_hit 3\nreleased\nhit pc_hit 4\nclosed pc_hit 4\n") == 0
-          && target_pc_count == 4,
+          && (target_pc_count & ~PC_WINDOW_CLOSED) == 4,
           "a window closed after the trigger is recorded and stops the count");
+    pc_reset();
+
+    /* fim_exit comes first (983 of 984 hits): the window is closed before
+     * its trigger holds that vCPU, so another vCPU's two later hits are
+     * not counted or recorded while the campaign answers. */
+    g_snprintf(trigger_file, sizeof(trigger_file), "%s/pc-miss.trigger", dir);
+    g_snprintf(witness_file, sizeof(witness_file), "%s/pc-miss.witness", dir);
+    witness_fd = open(witness_file,
+                      O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    pc_reset();
+    target_pc = 0x80001000;
+    fim_exit_addr = 0x80002000;
+    target_pc_hits = 984;
+    target_pc_last = 1000;
+    target_pc_count = 983;
+    sleeps = 0;
+    release_on = 3;
+    exit_hold_probe = true;
+    late_hits_done = false;
+    pthread_t exiting;
+    pthread_create(&exiting, NULL, exit_vcpu, NULL);
+    while (!__atomic_load_n(&fired_recorded, __ATOMIC_SEQ_CST)) {
+        pause_briefly();
+    }
+    pthread_t late_vcpu;
+    pthread_create(&late_vcpu, NULL, two_late_hits, NULL);
+    pthread_join(exiting, NULL);
+    pthread_join(late_vcpu, NULL);
+    exit_hold_probe = false;
+    close(witness_fd);
+    witness_fd = -1;
+    unlink(trigger_file);
+    g_autofree char *miss = read_all(witness_file);
+    check(strcmp(miss, "fired fim_exit 983\nreleased\n") == 0
+          && (target_pc_count & ~PC_WINDOW_CLOSED) == 983,
+          "no hit is counted after fim_exit fired on a miss, on any vCPU");
     pc_reset();
 
     /* A counted stop (target_pc_last=6): the trigger fires on hit 3 and
