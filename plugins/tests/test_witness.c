@@ -152,6 +152,22 @@ int main(void)
           && strstr(unknown, "released") == NULL,
           "a trigger that still cannot be checked is recorded unverified");
 
+    /* The hang cutoff is recorded in this launch's witness, before the
+     * marker and the log line (a -D log can be shared or renamed). */
+    g_snprintf(witness_file, sizeof(witness_file), "%s/h.witness", dir);
+    g_snprintf(hang_trigger_file, sizeof(hang_trigger_file), "%s/h.hang", dir);
+    witness_fd = open(witness_file,
+                      O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    hang_icount = 900;
+    hang_cutoff(900);
+    close(witness_fd);
+    witness_fd = -1;
+    hang_icount = 0;
+    g_autofree char *hang = read_all(witness_file);
+    g_autofree char *marker = read_all(hang_trigger_file);
+    check(strcmp(hang, "hang 900\n") == 0 && strcmp(marker, "900\n") == 0,
+          "the hang cutoff is recorded in the witness and the marker");
+
     /* The record survives a directory that turns read-only after the
      * witness was opened (the file is already open). */
     g_snprintf(trigger_file, sizeof(trigger_file), "%s/ro.trigger", dir);

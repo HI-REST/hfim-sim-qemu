@@ -54,11 +54,20 @@ gets one record a line:
   the machine, it means the pause landed past the target, for example at
   the end of a translation block. The check stays on every instruction
   until it fires once, and works with and without `-icount`.
+- `unverified <reason>`: the hold ended and the trigger file could not be
+  checked (an error other than "no such file", such as no search
+  permission on its directory). Only a missing file counts as a release,
+  so this stop is not certified.
+- `hang <n>`: the hang cutoff ended the run at count `n`, written before
+  the marker file and before QEMU exits. The witness is named per launch,
+  unlike a `-D` log, which workers can share, QEMU can rename (`%d`) and a
+  container can keep to itself.
 
-A stop is good only on `fired` and `released` with neither of the other
-two: a missing record never reads as a good stop. A record that cannot be
-written (a full disk) prints `[icount] WITNESS write failed` on the plugin
-log. Without `witness=` nothing is written and nothing changes, so a host
+A stop is good only on `fired` and `released` with none of `expired`,
+`overshot` or `unverified`: a missing record never reads as a good stop.
+A record that cannot be written (a full disk) prints
+`[icount] WITNESS write failed` on the plugin log and on QEMU's stderr.
+The hang cutoff's `HANG cutoff` line also goes to QEMU's stderr. Without `witness=` nothing is written and nothing changes, so a host
 that does not ask for the witness sees the plugin as before.
 
 ## Arguments

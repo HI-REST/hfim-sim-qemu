@@ -193,6 +193,7 @@ static void on_fim_init_exec(unsigned int vcpu_index, void *userdata)
 }
 
 static void fire_trigger(const char *what, uint64_t count);
+static void hang_cutoff(uint64_t count);
 
 /* Callback when fim_exit address is executed */
 static void on_fim_exit_exec(unsigned int vcpu_index, void *userdata)
@@ -296,6 +297,9 @@ static void witness_record(const char *record)
             g_autofree gchar *msg = g_strdup_printf(
                 "[icount] WITNESS write failed: %s", record);
             qemu_plugin_outs(msg);
+            /* Also on this launch's stderr: a campaign's -D moves the
+             * plugin log to a file the host does not read. */
+            fputs(msg, stderr);
             return;
         }
         done += (size_t)w;
@@ -455,27 +459,40 @@ static void on_hang_check(unsigned int vcpu_index, void *userdata)
 
     uint64_t count = qemu_plugin_u64_get(insn_count, vcpu_index);
     if (count >= hang_icount) {
-        hang_fired = true;
-
-        int fd = open(hang_trigger_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
-            char buf[64];
-            int len = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", count);
-            if (len > 0) {
-                ssize_t w = write(fd, buf, len);
-                (void)w;
-            }
-            close(fd);
-        }
-
-        g_autofree gchar *msg = g_strdup_printf(
-            "[icount] HANG cutoff at instruction %" PRIu64
-            " (limit %" PRIu64 "), terminating\n",
-            count, hang_icount);
-        qemu_plugin_outs(msg);
-
+        hang_cutoff(count);
         _exit(0);
     }
+}
+
+/* What the hang cutoff leaves behind before the process exits: the record
+ * in this launch's witness (when one was asked for), the marker file and
+ * the plugin log line. */
+static void hang_cutoff(uint64_t count)
+{
+    hang_fired = true;
+
+    g_autofree gchar *rec = g_strdup_printf("hang %" PRIu64 "\n", count);
+    witness_record(rec);
+
+    int fd = open(hang_trigger_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        char buf[64];
+        int len = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", count);
+        if (len > 0) {
+            ssize_t w = write(fd, buf, len);
+            (void)w;
+        }
+        close(fd);
+    }
+
+    g_autofree gchar *msg = g_strdup_printf(
+        "[icount] HANG cutoff at instruction %" PRIu64
+        " (limit %" PRIu64 "), terminating\n",
+        count, hang_icount);
+    qemu_plugin_outs(msg);
+    /* Also on this launch's own stderr: a -D log can be shared by other
+     * launches, renamed (%d) or private to a container. */
+    fputs(msg, stderr);
 }
 
 /* Translation callback: instrument each instruction in the TB */
