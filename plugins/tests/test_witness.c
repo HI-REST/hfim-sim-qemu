@@ -152,6 +152,37 @@ int main(void)
           && strstr(unknown, "released") == NULL,
           "a trigger that still cannot be checked is recorded unverified");
 
+    /* A PC-hit stop that came late: the vCPU that fired runs on and
+     * reaches target_pc again before the pause lands. That repeat hit is
+     * recorded (once), so the campaign refuses the stop whatever its
+     * precision setting; a hit on another vCPU is not the fired one. */
+    g_snprintf(trigger_file, sizeof(trigger_file), "%s/pc.trigger", dir);
+    g_snprintf(witness_file, sizeof(witness_file), "%s/pc.witness", dir);
+    witness_fd = open(witness_file,
+                      O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    triggered = false;
+    overshoot_seen = false;
+    target_pc_hits = 3;
+    target_pc_count = 0;
+    sleeps = 0;
+    release_on = 5;
+    on_target_pc(0, NULL);
+    on_target_pc(0, NULL);
+    on_target_pc(0, NULL);       /* fires, held, released on poll 5 */
+    on_target_pc(1, NULL);       /* another vCPU */
+    on_target_pc(0, NULL);       /* the fired vCPU, past its hit */
+    on_target_pc(0, NULL);
+    close(witness_fd);
+    witness_fd = -1;
+    unlink(trigger_file);
+    g_autofree char *pc = read_all(witness_file);
+    check(strcmp(pc, "fired pc_hit 3\nreleased\novershot pc_hit 5\n") == 0,
+          "a repeat hit of target_pc after the PC-hit fired is recorded");
+    triggered = false;
+    overshoot_seen = false;
+    target_pc_hits = 0;
+    target_pc_count = 0;
+
     /* The hang cutoff is recorded in this launch's witness, before the
      * marker and the log line (a -D log can be shared or renamed). */
     g_snprintf(witness_file, sizeof(witness_file), "%s/h.witness", dir);
