@@ -20,7 +20,7 @@
 /* The QEMU side of the plugin API. These tests never reach it. */
 uint64_t qemu_plugin_insn_vaddr(const struct qemu_plugin_insn *insn)
 { (void)insn; abort(); }
-int qemu_plugin_num_vcpus(void) { abort(); }
+int qemu_plugin_num_vcpus(void) { return 0; }  /* no scoreboard: count 0 */
 void qemu_plugin_register_atexit_cb(qemu_plugin_id_t id,
                                     qemu_plugin_udata_cb_t cb, void *userdata)
 { (void)id; (void)cb; (void)userdata; abort(); }
@@ -141,6 +141,9 @@ static void pc_reset(void)
     target_pc_count = 0;
     target_pc_last = 0;
     hold_over = false;
+    target_pc = 0;
+    fim_exit_addr = 0;
+    fim_exit_seen = false;
 }
 
 /* Another vCPU: once the trigger has fired, it takes hit 4. */
@@ -252,6 +255,34 @@ int main(void)
     g_autofree char *ahead = read_all(witness_file);
     check(strcmp(ahead, "fired pc_hit 3\novershot pc_hit 4\nreleased\n") == 0,
           "a later hit counted before the fired record is written after it");
+
+    /* The window closes (fim_exit) after the trigger: recorded with the
+     * count, and later hits, outside the window, are not counted. */
+    g_snprintf(trigger_file, sizeof(trigger_file), "%s/pc-closed.trigger", dir);
+    g_snprintf(witness_file, sizeof(witness_file), "%s/pc-closed.witness", dir);
+    witness_fd = open(witness_file,
+                      O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    pc_reset();
+    target_pc = 0x80001000;
+    fim_exit_addr = 0x80002000;
+    target_pc_last = 6;
+    sleeps = 0;
+    release_on = 5;
+    for (int i = 0; i < 4; i++) {
+        on_target_pc(0, NULL);
+    }
+    on_fim_exit_exec(0, NULL);
+    for (int i = 0; i < 4; i++) {
+        on_target_pc(0, NULL);
+    }
+    close(witness_fd);
+    witness_fd = -1;
+    unlink(trigger_file);
+    g_autofree char *closed = read_all(witness_file);
+    check(strcmp(closed, "fired pc_hit 3\nreleased\nhit pc_hit 4\nclosed pc_hit 4\n") == 0
+          && target_pc_count == 4,
+          "a window closed after the trigger is recorded and stops the count");
+    pc_reset();
 
     /* A counted stop (target_pc_last=6): the trigger fires on hit 3 and
      * every later hit up to 6 is recorded, hit 7 is the overshoot, and

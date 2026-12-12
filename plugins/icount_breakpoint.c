@@ -108,6 +108,10 @@ static bool triggered = false;              /* Whether trigger has fired */
  *                         vCPU (n is that hit, counted across vCPUs like
  *                         the drawn one): read before the campaign resumes
  *                         or injects, the stop is past the wanted hit
+ *   closed pc_hit <n>     after the trigger, the window closed (fim_exit)
+ *                         with n hits counted; hits after it are not
+ *                         counted, as in the golden's window, and a stop
+ *                         after it is outside the window
  *   unverified <errno>    the hold ended and the trigger file could not be
  *                         checked (an error other than "no such file", such
  *                         as EACCES on its directory): no release is
@@ -220,6 +224,8 @@ static void on_fim_init_exec(unsigned int vcpu_index, void *userdata)
 static void fire_trigger(const char *what, uint64_t count);
 static void record_pc_overshoot(void);
 static void hang_cutoff(uint64_t count);
+static void witness_record(const char *record);
+static void pause_briefly(void);
 
 /* Callback when fim_exit address is executed */
 static void on_fim_exit_exec(unsigned int vcpu_index, void *userdata)
@@ -232,8 +238,19 @@ static void on_fim_exit_exec(unsigned int vcpu_index, void *userdata)
          * waiting out its timeout on a machine that never exits. */
         if (target_pc != 0 && !triggered) {
             fire_trigger("fim_exit", target_pc_count);
+        } else if (target_pc != 0 && witness_fd >= 0) {
+            /* After the trigger the window can still close before the
+             * campaign's stop (a guest whose timing the hold changed): say
+             * so, with the count, so that stop is not taken as in it. */
+            while (!__atomic_load_n(&fired_recorded, __ATOMIC_SEQ_CST)) {
+                pause_briefly();
+            }
+            g_autofree gchar *rec = g_strdup_printf(
+                "closed pc_hit %" PRIu64 "\n",
+                __atomic_load_n(&target_pc_count, __ATOMIC_SEQ_CST));
+            witness_record(rec);
         }
-        fim_exit_seen = true;
+        __atomic_store_n(&fim_exit_seen, true, __ATOMIC_SEQ_CST);
         fim_exit_icount = get_total_insn_count();
         window_active = false;
         g_autofree gchar *out = g_strdup_printf(
@@ -486,7 +503,12 @@ static void on_target_pc(unsigned int vcpu_index, void *userdata)
 {
     (void)vcpu_index;
     (void)userdata;
+    /* Only hits inside [fim_init, fim_exit) count, as in the golden's
+     * histogram: the markers' callbacks run first on a shared address. */
     if (fim_init_addr != 0 && !fim_init_seen) {
+        return;
+    }
+    if (fim_exit_addr != 0 && __atomic_load_n(&fim_exit_seen, __ATOMIC_SEQ_CST)) {
         return;
     }
     uint64_t n = __atomic_add_fetch(&target_pc_count, 1, __ATOMIC_SEQ_CST);
@@ -593,15 +615,6 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
                 insn, QEMU_PLUGIN_INLINE_ADD_U64, insn_count, 1);
         }
 
-        /* PC-hit trigger: a callback on target_pc only; after the trigger
-         * it is the repeat-hit check, until that has fired */
-        if (target_pc != 0 && (!triggered ||
-                (witness_fd >= 0 && !overshoot_seen)) &&
-                qemu_plugin_insn_vaddr(insn) == target_pc) {
-            qemu_plugin_register_vcpu_insn_exec_cb(
-                insn, on_target_pc, QEMU_PLUGIN_CB_NO_REGS, NULL);
-        }
-
         /* Detect fim_init execution */
         if (fim_init_addr != 0 && !fim_init_seen) {
             uint64_t insn_addr = qemu_plugin_insn_vaddr(insn);
@@ -618,6 +631,17 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
                 qemu_plugin_register_vcpu_insn_exec_cb(
                     insn, on_fim_exit_exec, QEMU_PLUGIN_CB_NO_REGS, NULL);
             }
+        }
+
+        /* PC-hit trigger: a callback on target_pc only; after the trigger
+         * it is the repeat-hit check, until that has fired. Registered after
+         * the fim_init and fim_exit callbacks, which run first on a target
+         * at either address, as they do before the golden's window count. */
+        if (target_pc != 0 && (!triggered ||
+                (witness_fd >= 0 && !overshoot_seen)) &&
+                qemu_plugin_insn_vaddr(insn) == target_pc) {
+            qemu_plugin_register_vcpu_insn_exec_cb(
+                insn, on_target_pc, QEMU_PLUGIN_CB_NO_REGS, NULL);
         }
 
         /* Register per-PC window hit counter (W4). Gated at runtime by
