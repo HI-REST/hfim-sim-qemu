@@ -54,6 +54,12 @@ gets one record a line:
   the machine, it means the pause landed past the target, for example at
   the end of a translation block. The check stays on every instruction
   until it fires once, and works with and without `-icount`.
+- `overshot pc_hit <n>`: with `target_pc`, the vCPU the trigger fired on
+  reached `target_pc` again (its `n`-th hit overall). The target-PC
+  callback stays armed after the trigger until this fires once. Read
+  before the campaign resumes, it means the pause landed after the hit
+  that fired, so the campaign refuses the stop with or without a precise
+  setting.
 - `unverified <reason>`: the hold ended and the trigger file could not be
   checked (an error other than "no such file", such as no search
   permission on its directory). Only a missing file counts as a release,

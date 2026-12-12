@@ -98,6 +98,9 @@ static bool triggered = false;              /* Whether trigger has fired */
  *                         machine, that means the pause landed past the
  *                         target (at the end of a translation block, or
  *                         after an expired hold).
+ *   overshot pc_hit <n>   the vCPU the PC-hit trigger fired on reached
+ *                         target_pc again (its n-th hit overall): read
+ *                         before the campaign resumes, the pause came late
  *   unverified <errno>    the hold ended and the trigger file could not be
  *                         checked (an error other than "no such file", such
  *                         as EACCES on its directory): no release is
@@ -129,6 +132,7 @@ static bool overshoot_seen = false;         /* Whether overshot was recorded */
 static uint64_t target_pc = 0;              /* PC to count (0 = disabled) */
 static uint64_t target_pc_hits = 0;         /* Fire on this execution (1-based) */
 static uint64_t target_pc_count = 0;        /* Executions so far, all vCPUs */
+static unsigned int fired_vcpu = 0;          /* The vCPU the PC-hit fired on */
 
 /* Hang-cutoff configuration (parity with SOFIA's Hang outcome).
  * A SECOND icount target, relative to the same checkpoint as target_icount.
@@ -429,14 +433,25 @@ static void on_target_check(unsigned int vcpu_index, void *userdata)
  * window the golden's histogram (where K is drawn from) counts over. */
 static void on_target_pc(unsigned int vcpu_index, void *userdata)
 {
-    (void)vcpu_index;
     (void)userdata;
     if (fim_init_addr != 0 && !fim_init_seen) {
         return;
     }
     uint64_t n = __atomic_add_fetch(&target_pc_count, 1, __ATOMIC_RELAXED);
     if (n == target_pc_hits && !triggered) {
+        fired_vcpu = vcpu_index;
         fire_trigger("pc_hit", n);
+        return;
+    }
+    /* The vCPU that fired reached target_pc again: the stop did not land
+     * on the hit that fired (a pause that came late), or the campaign has
+     * resumed; it reads the witness before it does. Recorded once. */
+    if (triggered && witness_fd >= 0 && n > target_pc_hits &&
+            vcpu_index == fired_vcpu &&
+            !__atomic_exchange_n(&overshoot_seen, true, __ATOMIC_RELAXED)) {
+        g_autofree gchar *rec = g_strdup_printf(
+            "overshot pc_hit %" PRIu64 "\n", n);
+        witness_record(rec);
     }
 }
 
@@ -511,8 +526,10 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
                 insn, QEMU_PLUGIN_INLINE_ADD_U64, insn_count, 1);
         }
 
-        /* PC-hit trigger: a callback on target_pc only */
-        if (target_pc != 0 && !triggered &&
+        /* PC-hit trigger: a callback on target_pc only; after the trigger
+         * it is the repeat-hit check, until that has fired */
+        if (target_pc != 0 && (!triggered ||
+                (witness_fd >= 0 && !overshoot_seen)) &&
                 qemu_plugin_insn_vaddr(insn) == target_pc) {
             qemu_plugin_register_vcpu_insn_exec_cb(
                 insn, on_target_pc, QEMU_PLUGIN_CB_NO_REGS, NULL);
