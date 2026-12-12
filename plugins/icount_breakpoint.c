@@ -80,23 +80,37 @@ static uint64_t target_icount = 0;          /* Target instruction count (0 = dis
 static char trigger_file[256] = {0};        /* Trigger file path */
 static bool triggered = false;              /* Whether trigger has fired */
 
-/* Stop witness. The trigger holds the vCPU so the campaign can pause the
- * machine on the instruction that fired, but only for 2 s, and the pause
- * is a request the vCPU honours where it next checks for one. Two sibling
- * files of the trigger say what really happened, so the campaign can
- * refuse a stop that did not land where it asked:
- *   <trigger>.expired   the hold ran out with the trigger file still there
- *                       (nobody released it; the vCPU ran on)
- *   <trigger>.overshot  "instruction <count>": an instruction after the one
- *                       that fired started executing. Before the campaign
- *                       resumes the machine, that means the pause landed
- *                       past the target (at the end of a translation block,
- *                       or after an expired hold).
- * The overshoot check stays on every instruction until it fires once, so
- * it also covers code first translated after the trigger. It works the
- * same with and without -icount. */
+/* Stop witness (argument witness=<path>, opt-in: a host that does not ask
+ * for it gets no witness at all). The trigger holds the vCPU so the
+ * campaign can pause the machine on the instruction that fired, but only
+ * for 2 s, and the pause is a request the vCPU honours where it next
+ * checks for one. The witness says what really happened, so the campaign
+ * can refuse a stop that did not land where it asked. One record a line:
+ *   fired <what> <count>  the trigger fired (written before the trigger
+ *                         file, so it is there whenever the trigger is)
+ *   released              the campaign removed the trigger file within
+ *                         the hold
+ *   expired               the hold ran out with the trigger file still
+ *                         there (nobody released it; the vCPU ran on)
+ *   overshot <count>      an instruction after the one that fired started
+ *                         executing. Before the campaign resumes the
+ *                         machine, that means the pause landed past the
+ *                         target (at the end of a translation block, or
+ *                         after an expired hold).
+ * The file is opened (created, truncated) when the plugin is installed
+ * and stays open, so a record cannot fail on the directory or the name
+ * later on: a witness that cannot be opened stops QEMU from starting.
+ * The campaign accepts a stop only on fired + released with neither of
+ * the other two, so a missing record is never read as a good stop. A
+ * record that still fails to write (a full disk) prints a WITNESS line on
+ * the plugin log. The overshoot check stays on every instruction until it
+ * fires once, so it also covers code first translated after the trigger.
+ * It works the same with and without -icount. */
+static char witness_file[256] = {0};        /* Witness path (empty = none) */
+static int witness_fd = -1;                 /* Open for the whole run */
+static bool witness_too_long = false;       /* witness= did not fit */
 static uint64_t fired_count = 0;            /* Count the trigger fired at */
-static bool overshoot_seen = false;         /* Whether .overshot was written */
+static bool overshoot_seen = false;         /* Whether overshot was recorded */
 
 /* PC-hit trigger: fire the same trigger (file + held vCPU) on the
  * target_pc_hits-th execution of target_pc, counted over every vCPU. This
@@ -259,21 +273,25 @@ static void on_prearm_check(unsigned int vcpu_index, void *userdata)
     }
 }
 
-/* Write "<what> <count>\n" to path. Best effort: a witness that cannot be
- * written is simply missing, and the campaign treats that as unverified. */
-static void write_witness(const char *path, const char *what, uint64_t count)
+/* Append one record to the witness. A write that fails is said on the
+ * plugin log: the campaign reads that line as a stop it cannot verify. */
+static void witness_record(const char *record)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
+    if (witness_fd < 0) {
         return;
     }
-    char buf[96];
-    int len = snprintf(buf, sizeof(buf), "%s %" PRIu64 "\n", what, count);
-    if (len > 0) {
-        ssize_t w = write(fd, buf, len);
-        (void)w;
+    size_t len = strlen(record);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = write(witness_fd, record + done, len - done);
+        if (w <= 0) {
+            g_autofree gchar *msg = g_strdup_printf(
+                "[icount] WITNESS write failed: %s", record);
+            qemu_plugin_outs(msg);
+            return;
+        }
+        done += (size_t)w;
     }
-    close(fd);
 }
 
 /* Callback to check if target instruction count is reached */
@@ -282,6 +300,12 @@ static void write_witness(const char *path, const char *what, uint64_t count)
 static void fire_trigger(const char *what, uint64_t count)
 {
     triggered = true;
+
+    /* The witness first: whenever the campaign sees the trigger file,
+     * the record that it fired is already there. */
+    g_autofree gchar *fired_rec = g_strdup_printf(
+        "fired %s %" PRIu64 "\n", what, count);
+    witness_record(fired_rec);
 
     /* Create trigger file to signal the campaign code */
     int fd = open(trigger_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -313,15 +337,20 @@ static void fire_trigger(const char *what, uint64_t count)
      */
     for (int i = 0; i < 2000; i++) {
         if (access(trigger_file, F_OK) != 0) {
+            witness_record("released\n");
             return;  /* Trigger file removed = Python acknowledged */
         }
         usleep(1000);  /* 1ms */
     }
+    /* A release that came during the last sleep is still a release. */
+    if (access(trigger_file, F_OK) != 0) {
+        witness_record("released\n");
+        return;
+    }
 
     /* Nobody released the hold: the vCPU runs on from here, and wherever
      * a later pause lands is not the instruction that fired. Say so. */
-    g_autofree gchar *expired = g_strdup_printf("%s.expired", trigger_file);
-    write_witness(expired, what, count);
+    witness_record("expired\n");
     g_autofree gchar *note = g_strdup_printf(
         "[icount] TRIGGER %s %" PRIu64 " hold expired\n", what, count);
     qemu_plugin_outs(note);
@@ -336,13 +365,17 @@ static void on_target_check(unsigned int vcpu_index, void *userdata)
 
     uint64_t count = qemu_plugin_u64_get(insn_count, vcpu_index);
     if (triggered) {
+        if (witness_fd < 0) {
+            return;
+        }
         /* A later instruction is starting: the stop did not land on the
-         * one that fired (or the campaign has resumed; it reads this file
-         * before it does). */
+         * one that fired (or the campaign has resumed; it reads the
+         * witness before it does). */
         if (count > fired_count) {
             overshoot_seen = true;
-            g_autofree gchar *path = g_strdup_printf("%s.overshot", trigger_file);
-            write_witness(path, "instruction", count);
+            g_autofree gchar *rec = g_strdup_printf(
+                "overshot %" PRIu64 "\n", count);
+            witness_record(rec);
         }
         return;
     }
@@ -469,7 +502,8 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
 
         /* Register target check callback (trigger mode); after the trigger
          * it is the overshoot check, until that has fired */
-        if (target_icount > 0 && !overshoot_seen) {
+        if (target_icount > 0 && (!triggered ||
+                (witness_fd >= 0 && !overshoot_seen))) {
             qemu_plugin_register_vcpu_insn_exec_cb(
                 insn, on_target_check, QEMU_PLUGIN_CB_NO_REGS, NULL);
         }
@@ -590,6 +624,13 @@ static void parse_args(int argc, char **argv)
             char *value = strchr(arg, '=') + 1;
             strncpy(trigger_file, value, sizeof(trigger_file) - 1);
             trigger_file[sizeof(trigger_file) - 1] = '\0';
+        } else if (g_str_has_prefix(arg, "witness=")) {
+            char *value = strchr(arg, '=') + 1;
+            if (strlen(value) >= sizeof(witness_file)) {
+                witness_too_long = true;  /* refused at install */
+            } else {
+                strcpy(witness_file, value);
+            }
         } else if (g_str_has_prefix(arg, "prearm_icount=")) {
             char *value = strchr(arg, '=') + 1;
             prearm_icount = strtoull(value, NULL, 10);  /* Parse as decimal */
@@ -627,6 +668,22 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         qemu_plugin_outs(msg);
     } else {
         qemu_plugin_outs("[icount] Mode: COUNT\n");
+    }
+
+    if (witness_too_long) {
+        fprintf(stderr, "[icount] ERROR: witness path too long\n");
+        return -1;
+    }
+    if (witness_file[0] != '\0') {
+        witness_fd = open(witness_file,
+                          O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC,
+                          0644);
+        if (witness_fd < 0) {
+            /* A stop nobody can witness must not run: refuse to start. */
+            fprintf(stderr, "[icount] ERROR: cannot open witness %s\n",
+                    witness_file);
+            return -1;
+        }
     }
 
     if (hang_icount > 0) {
