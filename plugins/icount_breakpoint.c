@@ -236,17 +236,21 @@ static void on_fim_exit_exec(unsigned int vcpu_index, void *userdata)
 {
     (void)vcpu_index;
     (void)userdata;
-    if (__atomic_exchange_n(&fim_exit_seen, true, __ATOMIC_SEQ_CST)) {
-        return;
-    }
     /* Close the window first and read the final count in the same step:
      * another vCPU's hit is counted before this or refused after it, also
-     * while this vCPU waits below on the campaign. */
-    uint64_t hits = 0;
-    if (target_pc != 0) {
-        hits = __atomic_fetch_or(&target_pc_count, PC_WINDOW_CLOSED,
-                                 __ATOMIC_SEQ_CST) & ~PC_WINDOW_CLOSED;
+     * while this vCPU waits below on the campaign. The step also elects the
+     * one vCPU that handles fim_exit: the one that set the closed bit. A
+     * vCPU that reaches fim_exit after it returns at once and runs on,
+     * also while the first is held below; the window is already closed,
+     * so none of its hits is counted. fim_exit_seen is published only
+     * after the close. */
+    uint64_t old = __atomic_fetch_or(&target_pc_count, PC_WINDOW_CLOSED,
+                                     __ATOMIC_SEQ_CST);
+    if (old & PC_WINDOW_CLOSED) {
+        return;
     }
+    __atomic_store_n(&fim_exit_seen, true, __ATOMIC_SEQ_CST);
+    uint64_t hits = old;
     /* The program finished before the armed PC-hit came: say so through
      * the trigger file, so the campaign draws another point instead of
      * waiting out its timeout on a machine that never exits. A count
@@ -846,6 +850,12 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
 
     if (witness_too_long) {
         fprintf(stderr, "[icount] ERROR: witness path too long\n");
+        return -1;
+    }
+    if (target_pc != 0 && target_pc_hits == 0) {
+        /* Hits count from 1: a trigger on hit 0 would never fire, and with
+         * a witness fim_exit would wait for its record forever. */
+        fprintf(stderr, "[icount] ERROR: target_pc needs target_pc_hits >= 1\n");
         return -1;
     }
     if (witness_file[0] != '\0') {

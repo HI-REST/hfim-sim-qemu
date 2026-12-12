@@ -9,6 +9,8 @@
  * (QEMU's plugin API is stubbed below; the tests never reach it.)
  */
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 
 #define usleep test_sleep
@@ -208,6 +210,86 @@ static char *pc_trial(const char *dir, int later)
     witness_fd = -1;
     unlink(trigger_file);
     return read_all(witness_file);
+}
+
+
+/* RACE_VCPUS vCPUs enter fim_exit at once, then each takes one more hit of the
+ * target, which lies after fim_exit and so outside the window. Returns how
+ * many of n trials counted such a hit or recorded an overshoot. With
+ * miss, the trigger has not fired (983 of 984 hits): fim_exit fires its
+ * own trigger and the campaign releases it at once. Otherwise the trigger
+ * fired on hit 984 and the count is at 1000 (target_pc_last). */
+#define RACE_VCPUS 4
+static atomic_uint race_epoch, race_ready[RACE_VCPUS], race_done[RACE_VCPUS];
+static unsigned race_trials;
+static void *race_vcpu(void *arg)
+{
+    unsigned h = (unsigned)(uintptr_t)arg;
+    for (unsigned epoch = 1; epoch <= race_trials; epoch++) {
+        atomic_store(&race_ready[h], epoch);
+        while (atomic_load(&race_epoch) < epoch) {
+        }
+        on_fim_exit_exec(h, NULL);
+        on_target_pc(h, NULL);
+        atomic_store(&race_done[h], epoch);
+    }
+    return NULL;
+}
+
+static unsigned exit_race(const char *dir, unsigned n, bool miss)
+{
+    g_snprintf(witness_file, sizeof(witness_file), "%s/race.witness", dir);
+    g_snprintf(trigger_file, sizeof(trigger_file), "%s/race.trigger", dir);
+    witness_fd = open(witness_file,
+                      O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    race_trials = n;
+    atomic_store(&race_epoch, 0);
+    for (int h = 0; h < RACE_VCPUS; h++) {
+        atomic_store(&race_ready[h], 0);
+        atomic_store(&race_done[h], 0);
+    }
+    pthread_t t[RACE_VCPUS];
+    for (int h = 0; h < RACE_VCPUS; h++) {
+        pthread_create(&t[h], NULL, race_vcpu, (void *)(uintptr_t)h);
+    }
+    unsigned bad = 0;
+    uint64_t want = miss ? 983 : 1000;
+    for (unsigned i = 1; i <= n; i++) {
+        for (int h = 0; h < RACE_VCPUS; h++) {
+            while (atomic_load(&race_ready[h]) < i) {
+                sched_yield();
+            }
+        }
+        pc_reset();
+        target_pc = 0x80000050;
+        fim_exit_addr = 0x80000058;
+        target_pc_hits = 984;
+        target_pc_last = 1000;
+        target_pc_count = want;
+        if (!miss) {
+            hold_over = fired_recorded = triggered = true;
+        }
+        sleeps = 0;
+        release_on = 1;
+        atomic_store(&race_epoch, i);
+        for (int h = 0; h < RACE_VCPUS; h++) {
+            while (atomic_load(&race_done[h]) < i) {
+                sched_yield();
+            }
+        }
+        if (target_pc_count != (PC_WINDOW_CLOSED | want) || pc_overshoot_at
+                || overshoot_seen) {
+            bad++;
+        }
+    }
+    for (int h = 0; h < RACE_VCPUS; h++) {
+        pthread_join(t[h], NULL);
+    }
+    close(witness_fd);
+    witness_fd = -1;
+    unlink(trigger_file);
+    pc_reset();
+    return bad;
 }
 
 int main(void)
@@ -436,6 +518,28 @@ int main(void)
     g_autofree char *ro = read_all(witness_file);
     check(strcmp(ro, "fired instruction 300\nexpired\n") == 0,
           "an open witness records into a directory made read-only");
+
+    /* fim_exit on several vCPUs at once: one closes the window and handles it,
+     * the other returns, and neither one's later hit is counted. */
+    unsigned fired_bad = exit_race(dir, 60000, false);
+    check(fired_bad == 0,
+          "vCPUs in fim_exit at once after the trigger count no later hit");
+    if (fired_bad) {
+        printf("  %u of 60000 trials\n", fired_bad);
+    }
+    unsigned miss_bad = exit_race(dir, 20000, true);
+    check(miss_bad == 0,
+          "vCPUs in fim_exit at once before the trigger count no later hit");
+    if (miss_bad) {
+        printf("  %u of 20000 trials\n", miss_bad);
+    }
+
+    /* A PC-hit trigger needs a hit to fire on, counted from 1. */
+    target_pc = 0x80001000;
+    target_pc_hits = 0;
+    check(qemu_plugin_install(0, NULL, 0, NULL) == -1,
+          "a PC-hit trigger without target_pc_hits refuses the install");
+    pc_reset();
 
     /* A witness that cannot be opened refuses the plugin install. */
     g_snprintf(witness_file, sizeof(witness_file), "%s/no/such/dir/w", dir);
