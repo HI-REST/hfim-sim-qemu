@@ -27,6 +27,7 @@
  */
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <glib.h>
 #include <inttypes.h>
@@ -97,6 +98,13 @@ static bool triggered = false;              /* Whether trigger has fired */
  *                         machine, that means the pause landed past the
  *                         target (at the end of a translation block, or
  *                         after an expired hold).
+ *   unverified <errno>    the hold ended and the trigger file could not be
+ *                         checked (an error other than "no such file", such
+ *                         as EACCES on its directory): no release is
+ *                         claimed, so the campaign refuses the stop
+ *   hang <count>          the hang cutoff ended the run at this count
+ *                         (written before the process exits; this file is
+ *                         named per launch, unlike a shared -D log)
  * The file is opened (created, truncated) when the plugin is installed
  * and stays open, so a record cannot fail on the directory or the name
  * later on: a witness that cannot be opened stops QEMU from starting.
@@ -294,6 +302,18 @@ static void witness_record(const char *record)
     }
 }
 
+/* Whether the campaign removed a trigger file: 1 when it is gone (ENOENT
+ * only), 0 while it is there, -1 when it cannot be told (any other error,
+ * such as EACCES on its directory; errno says which). An error is never
+ * taken as a release. */
+static int trigger_gone(const char *path)
+{
+    if (access(path, F_OK) == 0) {
+        return 0;
+    }
+    return errno == ENOENT ? 1 : -1;
+}
+
 /* Callback to check if target instruction count is reached */
 /* Write the trigger file and hold this vCPU until the campaign removes it
  * (or 2 s pass). Shared by the icount and the PC-hit trigger. */
@@ -336,15 +356,29 @@ static void fire_trigger(const char *what, uint64_t count)
      * file and send QMP stop, so this loop typically exits quickly.
      */
     for (int i = 0; i < 2000; i++) {
-        if (access(trigger_file, F_OK) != 0) {
+        if (trigger_gone(trigger_file) == 1) {
             witness_record("released\n");
             return;  /* Trigger file removed = Python acknowledged */
         }
         usleep(1000);  /* 1ms */
     }
     /* A release that came during the last sleep is still a release. */
-    if (access(trigger_file, F_OK) != 0) {
+    int gone = trigger_gone(trigger_file);
+    if (gone == 1) {
         witness_record("released\n");
+        return;
+    }
+    if (gone < 0) {
+        /* Whether the campaign released the hold cannot be told: claim
+         * no release, so the stop is refused instead of certified. */
+        int err = errno;
+        g_autofree gchar *rec = g_strdup_printf(
+            "unverified %s\n", g_strerror(err));
+        witness_record(rec);
+        g_autofree gchar *note = g_strdup_printf(
+            "[icount] TRIGGER %s %" PRIu64 " release unverified: %s\n",
+            what, count, g_strerror(err));
+        qemu_plugin_outs(note);
         return;
     }
 

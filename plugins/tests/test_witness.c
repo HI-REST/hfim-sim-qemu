@@ -11,7 +11,9 @@
 #include <sys/stat.h>
 
 #define usleep test_sleep
+#define access test_access
 #include "../icount_breakpoint.c"
+#undef access
 #undef usleep
 
 /* The QEMU side of the plugin API. These tests never reach it. */
@@ -53,6 +55,22 @@ int test_sleep(useconds_t usec)
         unlink(trigger_file);
     }
     return 0;
+}
+
+/* How many trigger checks fail with EACCES (a directory whose search
+ * permission is gone) before they see the file again; -1 = all of them. */
+static int access_errors;
+
+int test_access(const char *path, int mode)
+{
+    if (access_errors != 0) {
+        if (access_errors > 0) {
+            access_errors--;
+        }
+        errno = EACCES;
+        return -1;
+    }
+    return access(path, mode);
 }
 
 void qemu_plugin_outs(const char *text) { fputs(text, stderr); }
@@ -112,6 +130,27 @@ int main(void)
     g_autofree char *never = fire_once(dir, -1);
     check(strcmp(never, "fired instruction 300\nexpired\n") == 0,
           "a hold nobody released is recorded as expired");
+
+    /* A trigger file that cannot be checked (EACCES) is not a release:
+     * the hold goes on and ends expired when nobody releases it. */
+    access_errors = 120;
+    g_autofree char *denied = fire_once(dir, -1);
+    check(strcmp(denied, "fired instruction 300\nexpired\n") == 0,
+          "EACCES on the trigger directory is not recorded as released");
+
+    /* ... and once it can be checked again, a real release counts. */
+    access_errors = 120;
+    g_autofree char *later = fire_once(dir, 300);
+    check(strcmp(later, "fired instruction 300\nreleased\n") == 0,
+          "a release after EACCES ends is recorded as released");
+
+    /* Still unknown when the hold ends: unverified, never released. */
+    access_errors = -1;
+    g_autofree char *unknown = fire_once(dir, -1);
+    access_errors = 0;
+    check(g_str_has_prefix(unknown, "fired instruction 300\nunverified ")
+          && strstr(unknown, "released") == NULL,
+          "a trigger that still cannot be checked is recorded unverified");
 
     /* The record survives a directory that turns read-only after the
      * witness was opened (the file is already open). */
