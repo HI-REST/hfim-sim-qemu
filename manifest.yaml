@@ -3,8 +3,7 @@ name: hfim-sim-qemu
 description: >-
   Upstream QEMU 9.2.4 with the SD-card fix the PolarFire HSS needs; the virt
   machine boots a generic RV64 CPU (rv64) unless the board names another.
-version: 9.2.4             # the QEMU release this builds: build.sh and
-                           # install.sh clone tag v<version> upstream
+version: 9.2.5             # package release, still built from upstream v9.2.4
 core: ">=1.1,<2"
 backends: [qemu]
 sdk:
@@ -25,11 +24,10 @@ archs:
   arm:     {machine: virt, cpu: cortex-a15}
 runtime:
   docker:
-    image: hfim-sim-qemu:9.2.4
-    # No prebuilt image until one with this plugin (stop_witness) is
-    # published: the 9.2.4 image (sha256:094dc8f4...) carries the older
-    # plugin. Without a prebuilt ref, hfim builds the image from this
-    # checkout's Dockerfile.
+    image: hfim-sim-qemu:9.2.5
+    prebuilt:
+      ref: ghcr.io/hi-rest/hfim-sim-qemu@sha256:1cf917061ca82d25410f628f3199ed903e33cd8670c85a99e3b618c468613ec2
+      platforms: [linux/amd64]
     binary:
       riscv64: /opt/qemu/bin/qemu-system-riscv64
       aarch64: /opt/qemu/bin/qemu-system-aarch64
@@ -39,6 +37,9 @@ runtime:
       icount_breakpoint: /opt/qemu/lib/libicount_breakpoint.so
     tools:                 # binutils the campaign layer shells out to
       objdump: /usr/bin/riscv64-unknown-elf-objdump
+      objdump_by_arch:
+        riscv64: /usr/bin/riscv64-unknown-elf-objdump
+        aarch64: /usr/bin/aarch64-linux-gnu-objdump
     root: /opt/qemu
   native:
     install: install.sh

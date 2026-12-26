@@ -18,3 +18,12 @@ QEMU is built with the fixes in `patches/` applied (see
 the PolarFire SoC SD boot needs.
 
 The plugin's commit history starts in HFIM's `fim/plugins` directory.
+
+## 9.2.5
+
+The package builds upstream QEMU 9.2.4 and keeps the hfim >=1.1,<2 requirement. We compared RISC-V mmult runs on hfim 1.15.5, 1.20.0, 1.25.0, 1.26.0 and 1.27.0.
+For Docker `auto_registers`, 1.15.5 needs a matching host `objdump`. The manifest keeps the single RISC-V `objdump` path for older clients.
+From 1.27.0, hfim checks `objdump_by_arch` first for RISC-V or AArch64.
+List `target_registers` explicitly when no matching tool is available.
+The plugin records where execution stopped and counts PC hits inside
+the measurement window.
