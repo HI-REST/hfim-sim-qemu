@@ -18,3 +18,10 @@ QEMU is built with the fixes in `patches/` applied (see
 the PolarFire SoC SD boot needs.
 
 The plugin's commit history starts in HFIM's `fim/plugins` directory.
+
+## 9.2.5
+
+The package still builds upstream QEMU 9.2.4. Use hfim 1.27.0 or later
+to select the Docker image's RISC-V or AArch64 objdump for `auto_registers`.
+The plugin records where execution stopped and counts PC hits inside
+the measurement window.

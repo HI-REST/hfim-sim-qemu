@@ -54,7 +54,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libglib2.0-0 libpixman-1-0 libslirp0 zlib1g \
         gdb-multiarch \
         gcc-riscv64-unknown-elf gcc-aarch64-linux-gnu \
+        binutils-riscv64-unknown-elf binutils-aarch64-linux-gnu \
         make cmake python3 \
+    && test -x /usr/bin/riscv64-unknown-elf-objdump \
+    && test -x /usr/bin/aarch64-linux-gnu-objdump \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=plugin-builder /opt/qemu /opt/qemu
 COPY manifest.yaml /opt/qemu/manifest.yaml

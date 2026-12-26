@@ -12,7 +12,7 @@ PREFIX="${HFIM_SIM_QEMU:-/opt/hfim-sim-qemu}"
 VERSION=$(grep -E '^version:' "$ROOT/manifest.yaml" | awk '{print $2}')
 SRC="${QEMU_SRC:-$ROOT/build/qemu}"
 if [ ! -d "$SRC" ]; then
-    git clone --depth 1 --branch "v$VERSION" https://gitlab.com/qemu-project/qemu.git "$SRC"
+    git clone --depth 1 --branch v9.2.4 https://gitlab.com/qemu-project/qemu.git "$SRC"
 fi
 cd "$SRC"
 # Fixes this package carries on top of QEMU (see patches/README.md). A tree
