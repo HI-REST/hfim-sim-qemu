@@ -21,7 +21,9 @@ The plugin's commit history starts in HFIM's `fim/plugins` directory.
 
 ## 9.2.5
 
-The package still builds upstream QEMU 9.2.4. Use hfim 1.27.0 or later
-to select the Docker image's RISC-V or AArch64 objdump for `auto_registers`.
+The package builds upstream QEMU 9.2.4 and supports hfim 1.25.0 and later in the 1.x series.
+For Docker `auto_registers`, hfim 1.25 and 1.26 use the RISC-V `objdump` path.
+From 1.27.0, hfim checks `objdump_by_arch` first for RISC-V or AArch64.
+List `target_registers` explicitly when no matching tool is available.
 The plugin records where execution stopped and counts PC hits inside
 the measurement window.

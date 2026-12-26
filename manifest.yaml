@@ -4,7 +4,7 @@ description: >-
   Upstream QEMU 9.2.4 with the SD-card fix the PolarFire HSS needs; the virt
   machine boots a generic RV64 CPU (rv64) unless the board names another.
 version: 9.2.5             # package release, still built from upstream v9.2.4
-core: ">=1.27.0,<2"
+core: ">=1.25.0,<2"
 backends: [qemu]
 sdk:
   build_target: qemu-bare  # bare-metal ELF on the virt machine
@@ -37,7 +37,8 @@ runtime:
     plugins:
       icount_breakpoint: /opt/qemu/lib/libicount_breakpoint.so
     tools:                 # binutils the campaign layer shells out to
-      objdump:
+      objdump: /usr/bin/riscv64-unknown-elf-objdump
+      objdump_by_arch:
         riscv64: /usr/bin/riscv64-unknown-elf-objdump
         aarch64: /usr/bin/aarch64-linux-gnu-objdump
     root: /opt/qemu
