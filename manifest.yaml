@@ -4,7 +4,7 @@ description: >-
   Upstream QEMU 9.2.4 with the SD-card fix the PolarFire HSS needs; the virt
   machine boots a generic RV64 CPU (rv64) unless the board names another.
 version: 9.2.5             # package release, still built from upstream v9.2.4
-core: ">=1.25.0,<2"
+core: ">=1.1,<2"
 backends: [qemu]
 sdk:
   build_target: qemu-bare  # bare-metal ELF on the virt machine
@@ -25,10 +25,9 @@ archs:
 runtime:
   docker:
     image: hfim-sim-qemu:9.2.5
-    # No prebuilt image until one with this plugin (stop_witness) is
-    # published: the 9.2.4 image (sha256:094dc8f4...) carries the older
-    # plugin. Without a prebuilt ref, hfim builds the image from this
-    # checkout's Dockerfile.
+    prebuilt:
+      ref: ghcr.io/hi-rest/hfim-sim-qemu@sha256:1cf917061ca82d25410f628f3199ed903e33cd8670c85a99e3b618c468613ec2
+      platforms: [linux/amd64]
     binary:
       riscv64: /opt/qemu/bin/qemu-system-riscv64
       aarch64: /opt/qemu/bin/qemu-system-aarch64
