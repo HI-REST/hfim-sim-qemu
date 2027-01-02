@@ -26,12 +26,21 @@ under a lock, since under MTTCG each vCPU is a host thread.
 
 **Trigger** (injection run). When the armed condition is met the plugin
 writes the trigger file and holds that vCPU until the campaign removes
-the file, which it does once it has paused the VM over QMP. Conditions:
+the file after sending QMP stop and before awaiting its reply. Conditions:
 
 - an instruction count (`target_icount`), for icount mode;
 - the K-th execution of one PC (`target_pc`, `target_pc_hits`), for a
   large breakpoint-mode hit instance, which gdb would otherwise count with
   one machine stop per hit. Only that instruction carries a callback.
+
+On an SMP guest with N vCPUs, harts that reach the target PC during the
+last 2N visits before the trigger wait on their already counted visits. Until
+the trigger fires, one waiter can proceed each millisecond so a guest
+with idle harts or a shared lock can still make progress. When it fires,
+waiters stay parked until release or expiry. Each wait is capped at two
+seconds. This can change scheduling near the stop. Other code continues
+in parallel, and a late hit still invalidates an exact stop. Hosts without
+a witness cannot verify the stop.
 
 The file says what fired: `instruction <n>`, `pc_hit <n>`, or
 `fim_exit <n>` when the program reached `fim_exit` before an armed PC hit.
@@ -83,8 +92,7 @@ A stop is good only on `fired` and `released` with none of `expired`,
 `overshot` or `unverified`: a missing record never reads as a good stop.
 A record that cannot be written (a full disk) prints
 `[icount] WITNESS write failed` on the plugin log and on QEMU's stderr.
-The hang cutoff's `HANG cutoff` line also goes to QEMU's stderr. Without `witness=` nothing is written and nothing changes, so a host
-that does not ask for the witness sees the plugin as before.
+The hang cutoff's `HANG cutoff` line also goes to QEMU's stderr. Without `witness=` the plugin writes no witness records.
 
 ## Arguments
 

@@ -159,7 +159,7 @@ static bool fired_recorded = false;          /* "fired" is in the witness */
  * for the hold to end: under MTTCG the other vCPUs run on during the hold,
  * and without the wait one of them could run thousands of hits past K
  * before the pause lands. 0 = off: the overshoot record is the hit after
- * target_pc_hits and nothing waits, as before. */
+ * target_pc_hits and later hits do not wait. */
 static uint64_t target_pc_last = 0;
 static bool hold_over = false;               /* The trigger's hold has ended */
 
@@ -515,6 +515,43 @@ static void pause_briefly(void)
     nanosleep(&ts, NULL);
 }
 
+/* A plugin callback cannot cancel its instruction. Parking a peer on
+ * hit K+1 would already be too late: QMP lets the current block finish.
+ * Instead let contenders gather on already counted hits just before K.
+ * Only the last 2 * smp_vcpus hits before K use this path. If nobody reaches K,
+ * let one contender proceed every millisecond, even if a hart is idle,
+ * needs a lock held by a parked peer, or runs on the same host thread.
+ * Any late arrival still goes through the normal overshoot check. */
+static uint64_t approach_hits;
+static gint64 next_release;
+
+static void wait_for_pc_trigger(void)
+{
+    gint64 now = g_get_monotonic_time();
+    const gint64 interval_us = 1000;
+    const gint64 deadline = now + 2 * G_USEC_PER_SEC;
+    gint64 expected = 0;
+    __atomic_compare_exchange_n(&next_release, &expected, now + interval_us,
+                                false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    while (now < deadline && !__atomic_load_n(&hold_over, __ATOMIC_SEQ_CST)) {
+        uint64_t count = __atomic_load_n(&target_pc_count, __ATOMIC_SEQ_CST);
+        if (count & PC_WINDOW_CLOSED) {
+            return;
+        }
+        if (count < target_pc_hits) {
+            expected = __atomic_load_n(&next_release, __ATOMIC_SEQ_CST);
+            if (now >= expected &&
+                __atomic_compare_exchange_n(&next_release, &expected,
+                                            now + interval_us, false,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                return;
+            }
+        }
+        pause_briefly();
+        now = g_get_monotonic_time();
+    }
+}
+
 static void on_target_pc(unsigned int vcpu_index, void *userdata)
 {
     (void)vcpu_index;
@@ -533,6 +570,10 @@ static void on_target_pc(unsigned int vcpu_index, void *userdata)
     } while (!__atomic_compare_exchange_n(&target_pc_count, &c, c + 1, false,
                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
     uint64_t n = c + 1;
+    if (n < target_pc_hits && target_pc_hits - n <= approach_hits) {
+        wait_for_pc_trigger();
+        return;
+    }
     if (n == target_pc_hits && !triggered) {
         fire_trigger("pc_hit", n);
         return;
@@ -839,8 +880,6 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
                                            const qemu_info_t *info,
                                            int argc, char **argv)
 {
-    (void)info;
-
     /* Parse command-line arguments */
     parse_args(argc, argv);
 
@@ -907,6 +946,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             "[icount] PC-hit trigger: 0x%" PRIx64 " on hit %" PRIu64 " (trigger=%s)\n",
             target_pc, target_pc_hits, trigger_file);
         qemu_plugin_outs(msg);
+    }
+
+    if (target_pc && info && info->system_emulation && info->system.smp_vcpus > 1) {
+        approach_hits = 2ULL * info->system.smp_vcpus;
     }
 
     /* Only the PC-hit trigger armed: nothing reads the instruction count,

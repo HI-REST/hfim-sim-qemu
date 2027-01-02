@@ -3,7 +3,7 @@ name: hfim-sim-qemu
 description: >-
   Upstream QEMU 9.2.4 with the SD-card fix the PolarFire HSS needs; the virt
   machine boots a generic RV64 CPU (rv64) unless the board names another.
-version: 9.2.5             # package release, still built from upstream v9.2.4
+version: 9.2.6             # package release, still built from upstream v9.2.4
 core: ">=1.1,<2"
 backends: [qemu]
 sdk:
@@ -24,9 +24,9 @@ archs:
   arm:     {machine: virt, cpu: cortex-a15}
 runtime:
   docker:
-    image: hfim-sim-qemu:9.2.5
+    image: hfim-sim-qemu:9.2.6
     prebuilt:
-      ref: ghcr.io/hi-rest/hfim-sim-qemu@sha256:1cf917061ca82d25410f628f3199ed903e33cd8670c85a99e3b618c468613ec2
+      ref: ghcr.io/hi-rest/hfim-sim-qemu@sha256:7aa9bb0ee535e5ed891077e9e2a3294ea3d0d4417620840408d86a5062fd09d4
       platforms: [linux/amd64]
     binary:
       riscv64: /opt/qemu/bin/qemu-system-riscv64
