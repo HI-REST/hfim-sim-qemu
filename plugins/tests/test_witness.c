@@ -13,6 +13,10 @@
 #include <stdatomic.h>
 #include <sys/stat.h>
 
+#include <unistd.h>
+int test_sleep(useconds_t usec);
+int test_access(const char *path, int mode);
+
 #define usleep test_sleep
 #define access test_access
 #include "../icount_breakpoint.c"
@@ -148,6 +152,8 @@ static void pc_reset(void)
     overshoot_seen = false;
     fired_recorded = false;
     pc_overshoot_at = 0;
+    approach_hits = 0;
+    next_release = 0;
     target_pc_hits = 3;
     target_pc_count = 0;
     target_pc_last = 0;
@@ -290,6 +296,17 @@ static unsigned exit_race(const char *dir, unsigned n, bool miss)
     unlink(trigger_file);
     pc_reset();
     return bad;
+}
+
+static atomic_uint early_returns;
+
+static void *contender(void *arg)
+{
+    on_target_pc((unsigned)(uintptr_t)arg, NULL);
+    if (!__atomic_load_n(&hold_over, __ATOMIC_SEQ_CST)) {
+        atomic_fetch_add(&early_returns, 1);
+    }
+    return NULL;
 }
 
 int main(void)
@@ -479,6 +496,35 @@ int main(void)
     check(other_held_before_release &&
           strcmp(held, "fired pc_hit 3\nhit pc_hit 4\nreleased\n") == 0,
           "another vCPU's later hit during the hold waits for the hold to end");
+
+    /* Three peers reach the same PC before the fourth fires. Keep the
+     * progress timer out of this test so host scheduling cannot race it. */
+    pc_reset();
+    approach_hits = 8;
+    target_pc_hits = 4;
+    next_release = G_MAXINT64;
+    sleeps = 0;
+    release_on = 2;
+    pthread_t peers[3];
+    for (unsigned h = 0; h < 3; h++) {
+        pthread_create(&peers[h], NULL, contender, (void *)(uintptr_t)h);
+    }
+    while (__atomic_load_n(&target_pc_count, __ATOMIC_SEQ_CST) < 3) {
+        pause_briefly();
+    }
+    on_target_pc(3, NULL);
+    for (unsigned h = 0; h < 3; h++) {
+        pthread_join(peers[h], NULL);
+    }
+    check(!atomic_load(&early_returns) && target_pc_count == 4 && hold_over,
+          "all four contenders park through release on hit four");
+
+    pc_reset();
+    approach_hits = 8;
+    on_target_pc(0, NULL);
+    on_target_pc(0, NULL);
+    check(target_pc_count == 2 && !hold_over && next_release != 0,
+          "a single active hart on an SMP guest can make progress alone");
 
     /* A stop on the drawn hit records nothing more. */
     g_autofree char *exact = pc_trial(dir, -1);
