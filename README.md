@@ -19,6 +19,13 @@ the PolarFire SoC SD boot needs.
 
 The plugin's commit history starts in HFIM's `fim/plugins` directory.
 
+## 9.2.6
+
+For multi-hart PC-hit stops, the plugin briefly holds competing harts
+near the requested hit. This reduces late stops. Clients that check the
+stop witness still reject any detected overshoot. Single-hart execution
+is unchanged.
+
 ## 9.2.5
 
 The package builds upstream QEMU 9.2.4 and keeps the hfim >=1.1,<2 requirement. We compared RISC-V mmult runs on hfim 1.15.5, 1.20.0, 1.25.0, 1.26.0 and 1.27.0.
